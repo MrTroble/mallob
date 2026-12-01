@@ -23,7 +23,7 @@
 #ifdef DEBUG
 #define MGI_DB_CHECK(value, text, ...) MGI_ERROR_CHECK(value, text, assert(false);, ##__VA_ARGS__)
 #else
-#define MGI_DB_CHECK(value, text, ...)
+#define MGI_DB_CHECK(value, text, ...) value;
 #endif
 
 namespace mgi

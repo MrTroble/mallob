@@ -210,6 +210,8 @@ message("GPU Support enabled")
 
 file(GLOB kernelfiles "src/mgi_kernel/*.*")
 
+file(COPY "instances" DESTINATION "${CMAKE_BINARY_DIR}")
+
 include(FetchContent)
 
 if(NOT DEFINED MALLOB_GPU_API)
