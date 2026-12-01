@@ -2,6 +2,7 @@
 #include "MGIShared.hpp"
 MGI_CONST m_uint MAX_SIZE_CACHED = 256;
 
+#ifndef VULKAN
 // TODO Redo with sorting
 bool checkIsInverseIn(int clause, MGI_IN int *literalsBegin, MGI_IN int *literalsEnd)
 {
@@ -44,6 +45,7 @@ MGI_KERNEL(findResolvents) (MGI_IN int *clauses, MGI_IN m_uint *clausesStarts, M
         }
     }
 }
+#endif
 
 // TODO Prefetching
 MGI_KERNEL(findResolventsReservoir)(MGI_GLOBAL MGIInfo *info, 
@@ -159,7 +161,7 @@ MGI_KERNEL(resolve)(MGI_GLOBAL MGIInfo *info, MGI_IN MGIReservoir *resolve,
                         MGI_IN int *clauses2, MGI_IN m_uint *clausesStarts2, 
                         MGI_IN m_uint *clauseOuts, MGI_GLOBAL int *newClause)
 {
-    MGI_GLOBAL int *iterOut = newClause + clauseOuts[MGI_GID_X];
+    m_uint iterOut = clauseOuts[MGI_GID_X];
     MGI_LOCAL MGIResolveInfo localResolve = resolve[MGI_GID_X].resolve;
     
     // First instance is the page index;
@@ -173,15 +175,15 @@ MGI_KERNEL(resolve)(MGI_GLOBAL MGIInfo *info, MGI_IN MGIReservoir *resolve,
     m_uint secondStart = clausesStarts2[localResolve.clauseTwo + 1];
     m_uint sizeSecond = clausesStarts2[localResolve.clauseTwo + 2] - secondStart - 1;
 
-    MGI_IN int *iter = clauses1 + firstStart;
-    MGI_IN int *currentEnd = iter + sizeFirst;
-    MGI_IN int *otherBegin = clauses2 + secondStart;
-    MGI_IN int *otherEnd = otherBegin + sizeSecond;
+    m_uint iter = firstStart;
+    m_uint currentEnd = iter + sizeFirst;
+    m_uint otherBegin = secondStart;
+    m_uint otherEnd = otherBegin + sizeSecond;
 
     while(!(otherBegin == otherEnd || iter == currentEnd)) // This actually resolves
     {
-        int l1 = *iter;
-        int l2 = *otherBegin;
+        int l1 = clauses1[iter];
+        int l2 = clauses2[otherBegin];
         // TODO Make this mathematical
         if (l1 == -l2)
         {
@@ -192,7 +194,7 @@ MGI_KERNEL(resolve)(MGI_GLOBAL MGIInfo *info, MGI_IN MGIReservoir *resolve,
         {
             iter++;
             otherBegin++;
-            *iterOut = l1;
+            newClause[iterOut] = l1;
             iterOut++;
         }
         else
@@ -202,27 +204,27 @@ MGI_KERNEL(resolve)(MGI_GLOBAL MGIInfo *info, MGI_IN MGIReservoir *resolve,
             if (l1 < l2)
             {
                 iter++;
-                *iterOut = l1;
+                newClause[iterOut] = l1;
             }
             else
             {
                 otherBegin++;
-                *iterOut = l2;
+                newClause[iterOut] = l2;
             }
             iterOut++;
         }
     }
     while (otherBegin != otherEnd)
     {
-        *iterOut = *otherBegin;
+        newClause[iterOut] = clauses2[otherBegin];
         otherBegin++;
         iterOut++;
     }
     while (iter != currentEnd)
     {
-        *iterOut = *iter;
+        newClause[iterOut] = clauses1[iter];
         iter++;
         iterOut++;
     }
-    *iterOut = 0;
+    newClause[iterOut] = 0;
 }
