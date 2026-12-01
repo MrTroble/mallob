@@ -125,10 +125,84 @@ namespace mgi
 #endif
 
 #ifdef MGI_API_VULKAN_HOST
+    inline std::vector<char> injectIntoSpirV(const std::vector<char> &source)
+    {
+        constexpr char OPCODE_CAPABILITY[] = { 17, 0, 2, 0 }; // OpCapability
+        constexpr size_t CAPABILITY_INJECTION_OFFSET = 20; // Offset of the first instruction in the SPIR-V binary
+        char OPCODE_EXTENSION[] = { 10, 0, 0, 0 }; // OpExtension with third byte for size
+        constexpr char OPCODE_ADDRESSES[] = { 4, 0, 0, 0 }; // Capability addresses
+        constexpr char EXTENSION_NAME_physical_storage_buffer[] = "SPV_KHR_physical_storage_buffer";
+        constexpr char OPCODE_PHYSICAL_STORAGE_BUFFER[] = { (char)0xE3, (char)0x14, 0, 0 }; // Capability physical_storage_buffer
+
+        if (source.size() < CAPABILITY_INJECTION_OFFSET || source.size() % sizeof(uint32_t) != 0)
+        {
+            LOG(V0_CRIT, "Cannot inject SPIR-V instructions: binary has an invalid size\n");
+            return {};
+        }
+
+        size_t extensionSourceOffset = CAPABILITY_INJECTION_OFFSET;
+        while (extensionSourceOffset + sizeof(uint32_t) <= source.size())
+        {
+            const uint32_t instruction =
+                static_cast<unsigned char>(source[extensionSourceOffset]) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(source[extensionSourceOffset + 1])) << 8) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(source[extensionSourceOffset + 2])) << 16) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(source[extensionSourceOffset + 3])) << 24);
+            const uint16_t opcode = instruction & 0xFFFF;
+            const uint16_t wordCount = instruction >> 16;
+            const size_t instructionSize = static_cast<size_t>(wordCount) * sizeof(uint32_t);
+            if (opcode == 10) {
+                extensionSourceOffset += instructionSize;
+                break;
+            }
+            if (wordCount == 0 || extensionSourceOffset + instructionSize > source.size())
+            {
+                LOG(V0_CRIT, "Cannot inject SPIR-V instructions: invalid instruction at byte %zu\n",
+                    extensionSourceOffset);
+                return {};
+            }
+            extensionSourceOffset += instructionSize;
+        }
+
+        constexpr size_t extensionStringSize = sizeof(EXTENSION_NAME_physical_storage_buffer);
+        constexpr size_t extensionPaddedSize = (extensionStringSize + 3) & ~size_t(3);
+        constexpr size_t extensionWordCount = 1 + extensionPaddedSize / sizeof(uint32_t);
+        OPCODE_EXTENSION[2] = static_cast<char>(extensionWordCount);
+
+        std::vector<char> capabilityInstructions;
+        //capabilityInstructions.insert(capabilityInstructions.end(), OPCODE_CAPABILITY,
+        //                              OPCODE_CAPABILITY + sizeof(OPCODE_CAPABILITY));
+        //capabilityInstructions.insert(capabilityInstructions.end(), OPCODE_ADDRESSES,
+        //                              OPCODE_ADDRESSES + sizeof(OPCODE_ADDRESSES));
+        capabilityInstructions.insert(capabilityInstructions.end(), OPCODE_CAPABILITY,
+                                      OPCODE_CAPABILITY + sizeof(OPCODE_CAPABILITY));
+        capabilityInstructions.insert(capabilityInstructions.end(), OPCODE_PHYSICAL_STORAGE_BUFFER,
+                                      OPCODE_PHYSICAL_STORAGE_BUFFER + sizeof(OPCODE_PHYSICAL_STORAGE_BUFFER));
+
+        std::vector<char> extensionInstructions;
+        extensionInstructions.insert(extensionInstructions.end(), OPCODE_EXTENSION,
+                                      OPCODE_EXTENSION + sizeof(OPCODE_EXTENSION));
+        extensionInstructions.insert(extensionInstructions.end(), EXTENSION_NAME_physical_storage_buffer,
+                                     EXTENSION_NAME_physical_storage_buffer + extensionStringSize);
+        extensionInstructions.resize(extensionInstructions.size() + extensionPaddedSize - extensionStringSize, 0);
+
+        std::vector<char> result = source;
+        result.insert(result.begin() + CAPABILITY_INJECTION_OFFSET,
+                      capabilityInstructions.begin(), capabilityInstructions.end());
+        const size_t EXTENSION_INJECTION_OFFSET = extensionSourceOffset + capabilityInstructions.size();
+        result.insert(result.begin() + EXTENSION_INJECTION_OFFSET,
+                      extensionInstructions.begin(), extensionInstructions.end());
+        return result;
+    }
+
     Kernel KernelLoader::loadKernel(VulkanDeferredAPI *api, const std::string &file)
     {
         // TODO Caching
-        const auto source = mgi::wholeFile<std::vector<char>>(std::string(MALLOB_SUBPROC_DISPATCH_PATH "/") + file + "_v.spv");
+        const auto originalSource =
+            mgi::wholeFile<std::vector<char>>(std::string(MALLOB_SUBPROC_DISPATCH_PATH "/") + file + "_v.spv");
+        if (originalSource.empty())
+            return {};
+        const auto source = injectIntoSpirV(originalSource);
         if (source.empty())
             return {};
 
