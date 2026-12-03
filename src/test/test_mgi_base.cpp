@@ -19,49 +19,49 @@ public:
 
     void testGpuPush(mgi::span<const int> value)
     {
-        if (!interface._verify_gpu_resolvents)
+        if (!interface._rebar._verify_gpu_resolvents)
         {
             LOG(V2_INFO, "Force on gpu resolvent verification!\n");
-            interface._verify_gpu_resolvents = true;
+            interface._rebar._verify_gpu_resolvents = true;
         }
-        interface.pushClausesToGpu(value);
+        interface._rebar.pushClausesToGpu(value);
     }
 
     void preTests()
     {
         const auto v = interface.fetchClausesFromGpu();
         assert(v.empty());
-        interface.pushClausesToGpu(mgi::span<const int>{});
+        interface._rebar.pushClausesToGpu(mgi::span<const int>{});
         const auto v2 = interface.fetchClausesFromGpu();
         assert(v2.empty());
     }
 
     std::vector<int> testWaitForTasks()
     {
-        auto status = interface._mgi_api.getStatus(from(interface.lastTask)).back();
+        auto status = interface._mgi_api.getStatus(from(interface._rebar.lastTask)).back();
         LOG(V2_INFO, "Status: %d!\n", status);
         while (status != TaskStatus::Complete)
         {
-            status = interface._mgi_api.getStatus(from(interface.lastTask)).back();
+            status = interface._mgi_api.getStatus(from(interface._rebar.lastTask)).back();
             LOG(V2_INFO, "Status: %d!\n", status);
             sleep(1);
         }
-        if (interface.lastTask)
-            interface._mgi_api.waitTasks(from(interface.lastTask));
-        if (!interface.tasksToRetire.empty())
-            interface._mgi_api.waitTasks(interface.tasksToRetire);
+        if (interface._rebar.lastTask)
+            interface._mgi_api.waitTasks(from(interface._rebar.lastTask));
+        if (!interface._rebar.tasksToRetire.empty())
+            interface._mgi_api.waitTasks(interface._rebar.tasksToRetire);
         return interface.fetchClausesFromGpu();
     }
 
     inline void print()
     {
-        printDebugOutput(interface._mgi_api, interface.resolutionKernel, interface.mgiInfo);
+        printDebugOutput(interface._mgi_api, interface._rebar.resolutionKernel, interface._rebar.mgiInfo);
     }
 
     std::vector<MGIReservoir> testAfterPush(size_t count)
     {
         std::vector<MGIReservoir> copyRes(count);
-        const auto readLock = interface._mgi_api.readMemory(interface.currentReservoir, from(ReadInfo{sizeof(MGIReservoir) * count}));
+        const auto readLock = interface._mgi_api.readMemory(interface._rebar.currentReservoir, from(ReadInfo{sizeof(MGIReservoir) * count}));
         std::copy((MGIReservoir *)readLock.ptr[0], (MGIReservoir *)readLock.ptr[0] + count, copyRes.begin());
         return copyRes;
     }
