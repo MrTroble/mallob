@@ -146,16 +146,20 @@ namespace mgi
         const auto sModule = device.createShaderModule(vk::ShaderModuleCreateInfo({}, source.size(), (const uint32_t *)source.data()));
         span entryPoints(moduleReflect.entry_points, moduleReflect.entry_point_count);
         std::unordered_map<std::string, VulkanPipelineInfo> pipeInfoLookup;
+
+        vk::DescriptorSetLayoutBinding descBinding(0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute);
+        const auto descSet = moduleReflect.descriptor_sets[0];
+        std::vector<vk::DescriptorSetLayoutBinding> bindings(descSet.binding_count, descBinding);
+        for(size_t i = 0; i < descSet.binding_count; i++) {
+            bindings[i].binding = i;
+        }
         for(const auto& ep : entryPoints) {
             LOG(V2_INFO, "Found entry point %s\n", ep.name);
             const auto& desc = *ep.descriptor_sets;
             assert(ep.descriptor_set_count == 1);
-            std::vector<vk::DescriptorSetLayoutBinding> bindings;
             span descSpan(desc.bindings, desc.binding_count);
             VulkanPipelineInfo pipeInfos;
             for(const auto desc : descSpan) {
-                vk::DescriptorSetLayoutBinding descBinding(desc->binding, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute);
-                bindings.push_back(descBinding);
                 pipeInfos.bindings.push_back(desc->binding);
             }
 

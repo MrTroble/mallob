@@ -2,7 +2,9 @@
 
 #include "DeferredAPICommon.hpp"
 
+#include <util/assert.hpp>
 #include <vulkan/vulkan.hpp>
+#include <unordered_set>
 
 #define CHECK_RESULT(result)                                             \
     if (result != vk::Result::eSuccess)                                  \
@@ -25,6 +27,8 @@ namespace mgi
         std::vector<vk::CommandPool> commandPools;
         std::vector<MemTypeTable> memoryTypeIndices;
         std::vector<std::mutex *> queuesProtects;
+        vk::detail::DispatchLoaderDynamic dispatcherInstance;
+        vk::DebugUtilsMessengerEXT debugMessenger;
     };
 
     struct PackedBuffer
@@ -67,6 +71,12 @@ namespace mgi
         std::vector<vk::PushConstantRange> pushConstants;
     };
 
+    struct FenceCommandBufferPack
+    {
+        vk::Fence fence;
+        vk::CommandBuffer cmd;
+    };
+
     class VulkanDeferredAPI
     {
 
@@ -78,6 +88,9 @@ namespace mgi
         ProtectedMap<std::unordered_map<size_t, size_t>> memoryCounter;
 
         ProtectedMap<std::unordered_map<size_t, MemoryType>> memoryType;
+        ProtectedMap<std::unordered_map<size_t, FenceCommandBufferPack>> eventToFence;
+        ProtectedMap<std::unordered_map<size_t, size_t>> fenceCounter;
+        std::vector<Task> eventDeletionQueue;
         ProtectedMap<std::unordered_map<size_t, std::shared_mutex *>> memoryMutex;
         std::vector<std::unordered_map<std::string, VulkanPipelineInfo>> pipelineInfo;
 
@@ -93,6 +106,38 @@ namespace mgi
         {
             // TODO make this device selection MPI dependent
             return setup.queues[0];
+        }
+
+        void cleanupEvents() {
+            const auto deviceID = selectDevice();
+            const auto device = setup.devices[deviceID];
+            std::lock_guard localGuard(eventToFence.mutex);
+            std::lock_guard localGuard2(fenceCounter.mutex);
+            std::vector<Task> newEventDeletionQueue;
+            for (const auto event : eventDeletionQueue) {
+                const auto fencePack = eventToFence.map[event.internal];
+                const auto result = device.getFenceStatus(fencePack.fence);
+                if(result == vk::Result::eNotReady) {
+                    newEventDeletionQueue.push_back(event);
+                    continue;
+                }
+                #ifdef DEBUG
+                if (!fencePack.fence) {
+                    LOG(V1_WARN, "Fence %zu is signaled, destroying event %zu", (size_t)(VkFence)fencePack.fence, event.internal);
+                    continue;
+                }
+                CHECK_RESULT(result);
+                #endif
+                const auto fenceID = (size_t)(VkFence)fencePack.fence;
+                fenceCounter.map[fenceID]--;
+                if (fenceCounter.map[fenceID] == 0) {
+                    device.destroyFence((VkFence)fencePack.fence);
+                    vk::CommandBuffer cmd = (VkCommandBuffer)fencePack.cmd;
+                    device.freeCommandBuffers(setup.commandPools[deviceID], cmd);
+                }
+                device.destroyEvent((VkEvent)event.internal);
+            }
+            eventDeletionQueue = newEventDeletionQueue;
         }
 
         inline PackedBuffer allocatePackedBuffer(size_t size, vk::Device device, size_t memType, vk::BufferUsageFlags flags)
@@ -268,6 +313,12 @@ namespace mgi
                     destOffset += r.size;
                     copies.push_back(cCopy);
                 }
+                vk::MemoryBarrier2 barrier(vk::PipelineStageFlagBits2::eTransfer | vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eCopy,
+                                            vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite,
+                                            vk::PipelineStageFlagBits2::eTransfer | vk::PipelineStageFlagBits2::eCopy,
+                                            vk::AccessFlagBits2::eTransferRead);
+                vk::DependencyInfo depInfo{{}, barrier};
+                cmd.pipelineBarrier2(depInfo);
                 cmd.copyBuffer(bufferDst, buffer.buffer, copies);
                 endSubmitAndWait(device, cmdPool, cmd);
                 
@@ -353,12 +404,17 @@ namespace mgi
             const auto deviceID = selectDevice();
             const auto device = setup.devices[deviceID];
             const auto cmdPool = setup.commandPools[deviceID];
-            
+            cleanupEvents();
+
             auto cmd = beginAndGet(device, cmdPool);
             std::vector<Task> queuedTasks;
             queuedTasks.reserve(tasks.size());
+            const auto fence = device.createFence({});
+            const auto fencePack = FenceCommandBufferPack{fence, cmd};
+            fenceCounter.insert({(size_t)(VkFence)fence, tasks.size()});
             for(auto& task : tasks) {
                 const auto event = device.createEvent({});
+                eventToFence.insert({(size_t)(VkEvent)event, fencePack});
                 const auto &pipeInfo = pipelineInfo[task.kernel.internal][task.function];
                 const auto descriptorSet = device.allocateDescriptorSets({pipeInfo.pool, pipeInfo.setLayout}).back();
 
@@ -366,7 +422,7 @@ namespace mgi
                 size_t counter = 0;
                 for(const auto descriptor : task.descriptor.memory) {
                     vk::DescriptorBufferInfo bufferInfo{(VkBuffer)descriptor.internal, 0, VK_WHOLE_SIZE};
-                    vk::WriteDescriptorSet write(descriptorSet, pipeInfo.bindings[counter], 0, vk::DescriptorType::eStorageBuffer, {}, bufferInfo);
+                    vk::WriteDescriptorSet write(descriptorSet, counter, 0, vk::DescriptorType::eStorageBuffer, {}, bufferInfo);
                     device.updateDescriptorSets(write, {});
                     counter++;
                 }
@@ -380,13 +436,17 @@ namespace mgi
                 const auto workgroupAmount = getWorkgroupAmount(task, task.kernel);
                 cmd.dispatch(workgroupAmount[0], workgroupAmount[1], workgroupAmount[2]);
                 // TODO use set 2
-                cmd.setEvent(event, vk::PipelineStageFlagBits::eComputeShader);
+                vk::MemoryBarrier2 memoryBarrier(vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite, 
+                    vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer | vk::PipelineStageFlagBits2::eCopy, 
+                    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eShaderRead);
+                vk::DependencyInfo depInfo{{}, memoryBarrier};
+                cmd.setEvent2(event, &depInfo);
                 queuedTasks.push_back({(size_t)(VkEvent)event});
             }
             cmd.end();
             const auto queue = selectQueue();
             vk::SubmitInfo submitInfo = {{}, {}, cmd};
-            queue.submit(submitInfo, nullptr);
+            queue.submit(submitInfo, fence);
             return queuedTasks;
         }
 
@@ -395,7 +455,8 @@ namespace mgi
             const auto deviceID = selectDevice();
             const auto device = setup.devices[deviceID];
 
-            for(const auto event : mgi::span((vk::Event*)tasks.data(), tasks.size())) {
+            std::vector<vk::Event> events((vk::Event*)tasks.data(), (vk::Event*)tasks.data() + tasks.size());
+            for(const auto event : events) {
                 while(device.getEventStatus(event) != vk::Result::eEventSet) {
                     std::this_thread::yield();
                 }
@@ -450,17 +511,57 @@ namespace mgi
 
         inline void freeObj(Task task)
         {
-            const auto deviceID = selectDevice();
-            const auto device = setup.devices[deviceID];
-            device.destroyEvent((VkEvent)task.internal);
+            std::lock_guard localGuard(eventToFence.mutex);
+            eventDeletionQueue.push_back(task);
         }
     };
+
+#ifdef DEBUG
+    static uint32_t vulkanSeverityToLoggerVerbosity(vk::DebugUtilsMessageSeverityFlagBitsEXT severity)
+    {
+        switch (severity)
+        {
+        case vk::DebugUtilsMessageSeverityFlagBitsEXT::eError:
+            return V0_CRIT;
+        case vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning:
+            return V1_WARN;
+        case vk::DebugUtilsMessageSeverityFlagBitsEXT::eInfo:
+            return V2_INFO;
+        case vk::DebugUtilsMessageSeverityFlagBitsEXT::eVerbose:
+            return V3_VERB;
+        default:
+            return V0_CRIT;
+        }
+    }
+
+    static vk::Bool32 debugUtilsMessengerCallbackEXT(vk::DebugUtilsMessageSeverityFlagBitsEXT messageSeverity, vk::DebugUtilsMessageTypeFlagsEXT messageTypes, 
+        vk::DebugUtilsMessengerCallbackDataEXT const *pCallbackData, void *pUserData)
+    {
+        const auto verbosity = vulkanSeverityToLoggerVerbosity(messageSeverity);
+        Logger::getMainInstance().log(verbosity,
+                                      "Vulkan validation layer: %s\n", pCallbackData->pMessage);
+        return VK_FALSE;
+    };
+#endif
 
     inline VulkanSetup initMGI(const InitInfo &info = {})
     {
         VulkanSetup setup;
 
         std::vector<const char *> extensions;
+#ifdef DEBUG
+        const auto instanceExtensionProperties = vk::enumerateInstanceExtensionProperties();
+        const auto debugUtilsExtension = std::find_if(
+            instanceExtensionProperties.begin(), instanceExtensionProperties.end(),
+            [](const vk::ExtensionProperties &property)
+            {
+                return strcmp(property.extensionName.data(), VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0;
+            });
+        if (debugUtilsExtension != instanceExtensionProperties.end())
+        {
+            extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        }
+#endif
         std::array<const char *, 1> layersRequested = {"VK_LAYER_KHRONOS_validation"};
         std::vector<const char *> layers;
         const auto layerProperties = vk::enumerateInstanceLayerProperties();
@@ -482,6 +583,19 @@ namespace mgi
         vk::InstanceCreateInfo instanceCreateInfo({}, &appInfo, layers, extensions);
         setup.instance = vk::createInstance(instanceCreateInfo);
 
+#ifdef DEBUG
+        setup.dispatcherInstance = vk::detail::DispatchLoaderDynamic(setup.instance, vkGetInstanceProcAddr);
+        if (debugUtilsExtension != instanceExtensionProperties.end())
+        {
+            vk::DebugUtilsMessengerCreateInfoEXT debugCreateInfo({}, vk::FlagTraits<vk::DebugUtilsMessageSeverityFlagBitsEXT>::allFlags,
+                                                                  vk::FlagTraits<vk::DebugUtilsMessageTypeFlagBitsEXT>::allFlags,
+                                                                  debugUtilsMessengerCallbackEXT);
+            setup.debugMessenger = setup.instance.createDebugUtilsMessengerEXT(debugCreateInfo, nullptr, setup.dispatcherInstance);
+            LOG(V2_INFO, "Vulkan debug utils extension found and enabled!\n");
+        } else {
+            LOG(V1_WARN, "Vulkan debug utils extension not found, skipping!\n");
+        }
+#endif
         std::vector<const char *> deviceExtensions;
         const auto physicalDevices = setup.instance.enumeratePhysicalDevices();
 
