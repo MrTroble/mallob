@@ -340,6 +340,7 @@ static void compareSpeed(mgi::DeferredAPI &api, const std::string &dir) {
 }
 
 int main(int argc, char *argv[]) {
+    MyMpi::init();
     Timer::init();
     Process::init(0);
     Random::init(rand(), rand());
@@ -370,5 +371,6 @@ int main(int argc, char *argv[]) {
 
     LOG(V2_INFO, "test_gpap_mgi: all tests passed\n");
     if (compare) compareSpeed(api, dir);
+    MPI_Finalize();
     return 0;
 }
