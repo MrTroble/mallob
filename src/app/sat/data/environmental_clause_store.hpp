@@ -63,7 +63,7 @@ public:
 
         // convert selection to array of zero-terminated clause literals
         for (int pos : selectedClauses) {
-            for (int i = pos; data[i] != 0; i++) output.push_back(data[i]);
+            for (int i = pos; data.size() > i && data[i] != 0; i++) output.push_back(data[i]);
             output.push_back(0);
         }
 
@@ -104,7 +104,7 @@ private:
 
                 // traverse clause literals (and determine clause length)
                 int clsLength = 0;
-                for (int i = pos; data[i] != 0; i++) {
+                for (int i = pos; data.size() > i && data[i] != 0; i++) {
                     clsLength++;
                     // push (still unselected) occurrences of literal
                     for (int p : occ[std::abs(data[i])]) {
