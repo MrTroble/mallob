@@ -1,3 +1,4 @@
+#include <cstring>
 #include "mpi.h"
 #include "util/random.hpp"
 #include "util/logger.hpp"
@@ -125,6 +126,14 @@ void testRoutine()
         assert(strcmp((const char *)readData.ptr[0], testData) == 0);
     }
     LOG(V2_INFO, "Read finished!\n");
+    {
+        const std::array copyInfos = {MemoryCopyInfo{sizeOfTestData}};
+        deferred.copyMemoryWait(memories[1], memories[0], copyInfos);
+
+        const auto copiedData = deferred.readMemory(memories[0], readInfos);
+        assert(std::memcmp(copiedData.ptr[0], testData, sizeOfTestData) == 0);
+    }
+    LOG(V2_INFO, "Memory Copy finished!\n");
 
     LOG(V2_INFO, "Start Task Testing!\n");
     std::vector<uint32_t> values(64);
@@ -172,6 +181,8 @@ void testRoutine()
         }
     }
     LOG(V2_INFO, "Memory Write finished!\n");
+
+    
 
     LOG(V2_INFO, "GPU Clause Interface test\n");
 
