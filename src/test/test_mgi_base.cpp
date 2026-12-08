@@ -29,10 +29,10 @@ public:
 
     void preTests()
     {
-        const auto v = interface.fetchClausesFromGpu();
+        const auto v = interface._rebar.pullResolveFromGPU();
         assert(v.empty());
         interface._rebar.pushClausesToGpu(mgi::span<const int>{});
-        const auto v2 = interface.fetchClausesFromGpu();
+        const auto v2 = interface._rebar.pullResolveFromGPU();
         assert(v2.empty());
     }
 
@@ -50,7 +50,7 @@ public:
             interface._mgi_api.waitTasks(from(interface._rebar.lastTask));
         if (!interface._rebar.tasksToRetire.empty())
             interface._mgi_api.waitTasks(interface._rebar.tasksToRetire);
-        return interface.fetchClausesFromGpu();
+        return interface._rebar.pullResolveFromGPU();
     }
 
     inline void print()
@@ -346,7 +346,7 @@ namespace test
 int main(int argc, char *argv[])
 {
 
-    // MyMpi::init();
+    MyMpi::init();
     Timer::init();
     int rank = 0; // MyMpi::rank(MPI_COMM_WORLD);
 
@@ -357,10 +357,10 @@ int main(int argc, char *argv[])
 
     Parameters params;
     params.init(argc, argv);
-    // MyMpi::setOptions(params);
+    MyMpi::setOptions(params);
 
     test::testResolutionKernel();
     testRoutine();
 
-    // MPI_Finalize();
+    MPI_Finalize();
 }

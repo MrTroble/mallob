@@ -76,7 +76,8 @@ namespace mgi
         cl_command_queue selectQueue()
         {
             // TODO make this device selection MPI dependent
-            return init.queues.back().back().get();
+            int rank = MyMpi::rank(MPI_COMM_WORLD);
+            return init.queues[rank % init.queues.size()].back().get();
         }
 
         static void clearGlobalReadLock(std::vector<void *> &ptr, void *queuePtr)
