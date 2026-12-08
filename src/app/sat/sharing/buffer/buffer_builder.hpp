@@ -90,9 +90,7 @@ public:
 
         //LOG(V2_INFO, "APPEND %s\n", c.toStr().c_str());
 
-        int numSwitches = 0;
         while (c.size != _it.clauseLength || c.lbd != _it.lbd) {
-            numSwitches++;
             _counter_position = _out->size();
             _out->push_back(0); // counter
             _it.nextLengthLbdGroup();

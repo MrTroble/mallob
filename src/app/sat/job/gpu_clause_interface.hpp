@@ -15,6 +15,7 @@
 #include "util/sys/thread_pool.hpp"
 #include "app/sat/data/environmental_clause_store.hpp"
 #include "app/sat/job/algo_rebar.hpp"
+#include "app/sat/job/algo_gpap.hpp"
 
 class InterfaceTestGpuClause;
 
@@ -29,6 +30,7 @@ private:
     mgi::DeferredAPI &_mgi_api;
     StaticClauseStore<true> _post_buffer;
     AlgoReBaR _rebar;
+    AlgoGPAP _gpap;
 
     const int _pageSize{65536};
 
@@ -37,7 +39,8 @@ private:
 public:
     GpuClauseInterface(mgi::DeferredAPI &mgiApi, const Parameters &params, bool useBackgroundThreads = true) : _mgi_api(mgiApi),
                                                                                                                _post_buffer(params, false, 256, true, 1 << 20),
-                                                                                                               _rebar(mgiApi, params.verifyGPUResolvents())
+                                                                                                               _rebar(mgiApi, params.verifyGPUResolvents()),
+                                                                                                               _gpap(mgiApi)
     {
         this->_useBackgroundThreads = useBackgroundThreads;
         if (useBackgroundThreads)
@@ -131,8 +134,12 @@ private:
             // Occasionally prepare a page of cohesive clauses
             // from the prebuffer and forward it to the GPU.
             const auto &clauses = _pre_buffer.getSelection(_pageSize);
+            #ifdef MALLOB_USE_GPAP
+            _gpap.pushClausesToGpu(mgi::span<const int>(clauses));
+            #else
             _rebar.pushClausesToGpu(mgi::span<const int>(clauses));
-
+            #endif
+            
             // TODO find a better periodicity / trigger
             usleep(1000 * 1000); // 1s
         }
@@ -165,6 +172,10 @@ private:
     // Not thread safe!
     std::vector<int> fetchClausesFromGpu()
     {
+        #ifdef MALLOB_USE_GPAP
+        return _gpap.pullResolveFromGPU();
+        #else
         return _rebar.pullResolveFromGPU();
+        #endif
     }
 };
