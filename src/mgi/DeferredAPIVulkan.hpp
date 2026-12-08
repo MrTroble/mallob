@@ -398,10 +398,10 @@ namespace mgi
             for (auto x : info.groupSizes)
             {
                 DIVIDER[counter] = x;
-                if ((x != 32 && x != 1))
+                if ((x != 1))
                 {
-                    LOG(V1_WARN, "Vulkan workgroup sizes must be 1 or 32, will be promoted to 32!\n");
-                    DIVIDER[counter] = 32;
+                    LOG(V1_WARN, "Vulkan workgroup sizes must currently be 1! FIXME\n");
+                    DIVIDER[counter] = 1;
                 }
                 counter++;
             }
