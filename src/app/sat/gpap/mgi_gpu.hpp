@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -21,6 +22,11 @@
 //    launch waits for the previous one, and every transfer first waits for the last launch.
 //  * MGI's reads and writes of device-only memory leak a staging buffer each. So host transfers
 //    go through one persistent host-visible bounce buffer, copied to and from on the device.
+//  * MGI's freeObj does not release a buffer. So free() keeps it, and alloc() first hands out the
+//    smallest kept buffer that fits and is at most twice the size asked. A new buffer is allocated
+//    up to a quarter larger than asked, so near sizes share a size class. The device memory held
+//    (deviceBytes) then grows only with the sizes seen, but it is not bounded by the budget: the
+//    grant counts the bytes asked for in use, not the rounding or the buffers kept.
 //
 // Not thread-safe, like the engine that owns it. `api` must outlive it.
 class MgiGpu final : public gpap::Gpu {
@@ -42,6 +48,9 @@ public:
     gpap_status memory(gpap::GpuMemory *out) override;
     // The largest buffer alloc() takes: the budget, and at most kMaxBufferBytes.
     int64_t maxBufferBytes() const;
+    // Bytes this plug holds on the device: the bounce and null buffers, and every buffer it took
+    // from MGI, in use or kept for reuse.
+    int64_t deviceBytes() const { return onDevice_; }
 
     gpap_status alloc(size_t bytes, gpap::GpuMem *out) override;
     void free(gpap::GpuMem m) override;
@@ -59,6 +68,10 @@ private:
     struct ParamBlock {
         std::vector<int64_t> values;
         gpap::GpuMem mem;
+    };
+    struct Buffer {
+        size_t bytes;      // as alloc() was asked, at least 16
+        size_t allocated;  // its size class: what MGI allocated
     };
 
     MgiGpu(mgi::DeferredAPI &api, size_t memBytes, mgi::Kernel kernel, mgi::Memory bounce,
@@ -79,7 +92,9 @@ private:
     const mgi::Memory null_;     // 16 bytes: what a kernel gets for a "no buffer" argument
     mgi::Task last_;             // the last launch, if any
     std::vector<gpap::GpuMem> views_;                  // offset views, freed at the next sync()
-    std::unordered_map<gpap::GpuMem, size_t> sizes_;   // bytes of every buffer alloc() made
+    std::unordered_map<gpap::GpuMem, Buffer> sizes_;   // every buffer alloc() handed out
+    std::map<size_t, std::vector<gpap::GpuMem>> spare_;   // freed buffers, by size class
     int64_t held_ = 0;           // bytes this plug holds: the bounce and null buffers, and sizes_
+    int64_t onDevice_ = 0;       // deviceBytes()
     std::unordered_map<std::string, std::vector<ParamBlock>> params_;   // per kernel, oldest first
 };

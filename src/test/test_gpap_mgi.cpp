@@ -197,6 +197,23 @@ static void testMgiGpuBasics(mgi::DeferredAPI &api) {
     for (GpuMem b : fills) g->free(b);
     // and grows back by what was freed (O's 4 bytes were allocated as MgiGpu's 16-byte minimum)
     CHECK(g->memory(&m) == GPAP_OK && m.free - grantBefore == int64_t(2048 + n + 100 + 16 + 10 * 64));
+    // MGI cannot release a buffer, so the plug keeps a freed one and hands it out again for a
+    // buffer of its size: the device memory it holds does not grow.
+    const int64_t onDevice = g->deviceBytes();
+    GpuMem again = 0, third = 0;
+    CHECK(g->alloc(1024, &again) == GPAP_OK && (again == A || again == B));
+    CHECK(g->alloc(1000, &third) == GPAP_OK && (third == A || third == B) && third != again);
+    CHECK(g->deviceBytes() == onDevice);
+    CHECK(g->upload(third, a.data(), 1000) == GPAP_OK && down(*g, third, 0, 1000) == std::vector<int8_t>(a.begin(), a.begin() + 1000));
+    g->free(again);
+    g->free(third);
+    // A kept buffer serves a request of up to twice its size, so buffers of a size that changes
+    // from round to round are reused; a smaller request gets a buffer of its own.
+    GpuMem half = 0, small = 0;
+    CHECK(g->alloc(600, &half) == GPAP_OK && (half == A || half == B) && g->deviceBytes() == onDevice);
+    CHECK(g->alloc(400, &small) == GPAP_OK && small != A && small != B && g->deviceBytes() > onDevice);
+    g->free(half);
+    g->free(small);
     LOG(V2_INFO, "testMgiGpuBasics: ok\n");
 }
 
