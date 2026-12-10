@@ -230,6 +230,26 @@ static void testMgiKnownAnswer(mgi::DeferredAPI &api) {
     LOG(V2_INFO, "testMgiKnownAnswer: ok\n");
 }
 
+// Engines one after another on one MgiGpu (MgiGpu::share), as mallob's GPU clause interface runs
+// them: each finds the known answer, and a later one allocates nothing new on the device.
+static void testSharedPlug(mgi::DeferredAPI &api) {
+    std::unique_ptr<MgiGpu> g;
+    CHECK(MgiGpu::open(api, size_t(1) << 30, &g) == GPAP_OK);
+    gpap_formula *f = tinyFormula();
+    int64_t onDevice = 0;
+    for (int round = 0; round < 3; round++) {
+        gpap_engine *e = nullptr;
+        CHECK(gpap::engine_create_on(f, nullptr, g->share(), &e) == GPAP_OK);
+        CHECK(std::string(gpap_engine_backend(e)) == "mgi");
+        CHECK(mine(e, 2) == kTinyExpected);
+        gpap_engine_free(e);
+        if (round == 1) onDevice = g->deviceBytes();
+        if (round == 2) CHECK(g->deviceBytes() == onDevice);
+    }
+    gpap_formula_free(f);
+    LOG(V2_INFO, "testSharedPlug: ok\n");
+}
+
 // The clauses of a DIMACS file. Lines starting with 'c', and an incremental instance's 'a'
 // (assumptions) lines, carry none; GPAP's own reader rejects the latter.
 // `litsOut` and `lensOut`, if given, receive the clauses.
@@ -423,6 +443,7 @@ int main(int argc, char *argv[]) {
     mgi::DeferredAPI api = mgi::initMGI();
     testMgiGpuBasics(api);
     testMgiKnownAnswer(api);
+    testSharedPlug(api);
 
     std::string dir = "instances";
     bool compare = false;

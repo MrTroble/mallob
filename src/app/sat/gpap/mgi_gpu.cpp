@@ -36,7 +36,43 @@ size_t sizeClass(size_t bytes) {
     return (bytes + step - 1) / step * step;
 }
 
+// MgiGpu::share's plug: every call goes to the MgiGpu, which it does not own.
+class SharedPlug final : public gpap::Gpu {
+public:
+    explicit SharedPlug(gpap::Gpu &g) : g_(g) {}
+    const char *backend() const override { return g_.backend(); }
+    const char *device_name() const override { return g_.device_name(); }
+    gpap_status make_current() override { return g_.make_current(); }
+    gpap_status memory(gpap::GpuMemory *out) override { return g_.memory(out); }
+    gpap_status alloc(size_t bytes, gpap::GpuMem *out) override { return g_.alloc(bytes, out); }
+    gpap_status alloc_rows(size_t rows, size_t rowBytes, gpap::GpuMem *out) override {
+        return g_.alloc_rows(rows, rowBytes, out);
+    }
+    void free(gpap::GpuMem m) override { g_.free(m); }
+    gpap_status zero(gpap::GpuMem m, size_t bytes) override { return g_.zero(m, bytes); }
+    gpap_status upload(gpap::GpuMem dst, const void *src, size_t bytes) override { return g_.upload(dst, src, bytes); }
+    gpap_status download(void *dst, gpap::GpuMem src, size_t offset, size_t bytes) override {
+        return g_.download(dst, src, offset, bytes);
+    }
+    gpap_status copy(gpap::GpuMem dst, gpap::GpuMem src, size_t bytes) override { return g_.copy(dst, src, bytes); }
+    gpap_status adopt(uintptr_t foreign, gpap::GpuMem *out) override { return g_.adopt(foreign, out); }
+    bool has_kernel(const char *key) const override { return g_.has_kernel(key); }
+    gpap_status run(const char *key, int64_t n0, int64_t n1, std::initializer_list<gpap::GpuArg> args) override {
+        return g_.run(key, n0, n1, args);
+    }
+    double stated_clock_hz() const override { return g_.stated_clock_hz(); }
+    int32_t resident_warps() const override { return g_.resident_warps(); }
+    bool kernel_timeout() const override { return g_.kernel_timeout(); }
+
+private:
+    gpap::Gpu &g_;
+};
+
 }  // namespace
+
+std::unique_ptr<gpap::Gpu> MgiGpu::share() {
+    return std::unique_ptr<gpap::Gpu>(new SharedPlug(*this));
+}
 
 gpap_status MgiGpu::open(mgi::DeferredAPI &api, size_t memBytes, std::unique_ptr<MgiGpu> *out,
                          const std::string &kernelFile) {

@@ -48,6 +48,10 @@ public:
     gpap_status memory(gpap::GpuMemory *out) override;
     // The largest buffer alloc() takes: the budget, and at most kMaxBufferBytes.
     int64_t maxBufferBytes() const;
+    // A plug for one engine on this plug's device, buffers and kernels. gpap::engine_create_on
+    // owns the plug it is given, so a host that creates engines one after another passes this one
+    // instead. Every call goes to this MgiGpu, which must outlive the engine.
+    std::unique_ptr<gpap::Gpu> share();
     // Bytes this plug holds on the device: the bounce and null buffers, and every buffer it took
     // from MGI, in use or kept for reuse.
     int64_t deviceBytes() const { return onDevice_; }
