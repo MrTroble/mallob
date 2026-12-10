@@ -27,6 +27,8 @@
 //    up to a quarter larger than asked, so near sizes share a size class. The device memory held
 //    (deviceBytes) then grows only with the sizes seen, but it is not bounded by the budget: the
 //    grant counts the bytes asked for in use, not the rounding or the buffers kept.
+//  * Without MALLOB_ASSERT, MGI ignores the errors its calls return. So run() refuses a launch MGI
+//    could not queue, and a launch that failed on the device fails the next transfer.
 //
 // Not thread-safe, like the engine that owns it. `api` must outlive it.
 class MgiGpu final : public gpap::Gpu {
@@ -81,8 +83,9 @@ private:
     MgiGpu(mgi::DeferredAPI &api, size_t memBytes, mgi::Kernel kernel, mgi::Memory bounce,
            mgi::Memory nullBuffer);
 
-    // Waits for the last launch, then frees the offset views of finished launches.
-    void sync();
+    // Waits for the last launch, then frees the offset views of finished launches. GPAP_ERR_CUDA if
+    // that launch failed.
+    gpap_status sync();
     // The device copy of a parameter block, kept for reuse (at most 8 per kernel).
     gpap_status paramBlock(const std::string &key, const std::vector<int64_t> &values,
                            gpap::GpuMem *out);

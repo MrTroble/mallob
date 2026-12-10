@@ -175,14 +175,21 @@ void MgiGpu::free(gpap::GpuMem m) {
     sizes_.erase(it);
 }
 
-void MgiGpu::sync() {
+gpap_status MgiGpu::sync() {
+    gpap_status st = GPAP_OK;
     if (last_) {
         api_.waitTasks(one(last_));
+        // Without MALLOB_ASSERT, MGI ignores the errors it gets: read the launch's own status.
+        if (api_.getStatus(one(last_)).at(0) == mgi::TaskStatus::Error) {
+            gpap::set_error("MGI: a kernel launch failed on the device");
+            st = GPAP_ERR_CUDA;
+        }
         api_.freeObj(last_);
         last_ = mgi::Task{};
     }
     for (gpap::GpuMem v : views_) free(v);
     views_.clear();
+    return st;
 }
 
 gpap_status MgiGpu::zero(gpap::GpuMem m, size_t bytes) {
@@ -192,7 +199,7 @@ gpap_status MgiGpu::zero(gpap::GpuMem m, size_t bytes) {
 
 gpap_status MgiGpu::upload(gpap::GpuMem dst, const void *src, size_t bytes) {
     if (bytes == 0) return GPAP_OK;
-    sync();
+    if (const gpap_status st = sync(); st != GPAP_OK) return st;
     const auto *bytesIn = static_cast<const uint8_t *>(src);
     for (size_t done = 0; done < bytes; done += kBounceBytes) {
         const size_t n = std::min(kBounceBytes, bytes - done);
@@ -205,7 +212,7 @@ gpap_status MgiGpu::upload(gpap::GpuMem dst, const void *src, size_t bytes) {
 
 gpap_status MgiGpu::download(void *dst, gpap::GpuMem src, size_t offset, size_t bytes) {
     if (bytes == 0) return GPAP_OK;
-    sync();
+    if (const gpap_status st = sync(); st != GPAP_OK) return st;
     auto *bytesOut = static_cast<uint8_t *>(dst);
     for (size_t done = 0; done < bytes; done += kBounceBytes) {
         const size_t n = std::min(kBounceBytes, bytes - done);
@@ -219,7 +226,7 @@ gpap_status MgiGpu::download(void *dst, gpap::GpuMem src, size_t offset, size_t 
 
 gpap_status MgiGpu::copy(gpap::GpuMem dst, gpap::GpuMem src, size_t bytes) {
     if (bytes == 0) return GPAP_OK;
-    sync();
+    if (const gpap_status st = sync(); st != GPAP_OK) return st;
     api_.copyMemoryWait(asMemory(src), asMemory(dst), one(mgi::MemoryCopyInfo{bytes, 0, 0}));
     return GPAP_OK;
 }
@@ -267,9 +274,13 @@ gpap_status MgiGpu::view(gpap::GpuMem src, size_t offset, gpap::GpuMem *out) {
     }
     const size_t bytes = it->second.bytes - offset;
     gpap::GpuMem v = 0;
-    const gpap_status st = alloc(bytes, &v);
+    gpap_status st = alloc(bytes, &v);
     if (st != GPAP_OK) return st;
-    sync();   // the copy must see every earlier launch
+    st = sync();   // the copy must see every earlier launch
+    if (st != GPAP_OK) {
+        free(v);
+        return st;
+    }
     api_.copyMemoryWait(asMemory(src), asMemory(v), one(mgi::MemoryCopyInfo{bytes, offset, 0}));
     *out = v;
     return GPAP_OK;
@@ -324,6 +335,11 @@ gpap_status MgiGpu::run(const char *key, int64_t n0, int64_t n1,
     if (last_) task.waitForTasks.push_back(last_);   // MGI's queue may run out of order
 
     const auto tasks = api_.queueTasks(one(task));
+    if (!tasks.at(0)) {   // without MALLOB_ASSERT, MGI returns no task when the launch fails
+        for (gpap::GpuMem v : launchViews) free(v);
+        gpap::set_error("MGI could not launch kernel '%s'", key);
+        return GPAP_ERR_CUDA;
+    }
     if (last_) api_.freeObj(last_);
     last_ = tasks.at(0);
     views_.insert(views_.end(), launchViews.begin(), launchViews.end());
