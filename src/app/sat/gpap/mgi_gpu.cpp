@@ -138,6 +138,13 @@ gpap_status MgiGpu::alloc(size_t bytes, gpap::GpuMem *out) {
         return GPAP_ERR_MEMORY;
     }
     const size_t size = std::max<size_t>(bytes, 16);   // MGI asserts on a zero-size buffer
+    // The budget holds for all the bytes in use, not only for one buffer: GPAP checks no budget on
+    // a host's plug, and the buffers it takes before it sizes a batch (the formula's) meet only this.
+    if (held_ + (int64_t)size > (int64_t)memBytes_) {
+        gpap::set_error("MGI: a buffer of %zu bytes would put the MGI plug past its %zu-byte budget "
+                        "(%lld bytes in use)", bytes, memBytes_, (long long)held_);
+        return GPAP_ERR_MEMORY;
+    }
     size_t allocated = sizeClass(size);
     if ((int64_t)allocated > maxBufferBytes()) allocated = size;
     *out = 0;

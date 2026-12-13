@@ -225,6 +225,26 @@ static void testMgiGpuBasics(mgi::DeferredAPI &api) {
     LOG(V2_INFO, "testMgiGpuBasics: ok\n");
 }
 
+// The budget holds for everything the plug holds, not only for one buffer: GPAP checks no budget on
+// a host's plug, so the buffers it takes before it sizes a batch (the formula's) meet only this one.
+// A freed buffer makes room again.
+static void testMgiGpuBudgetIsHard(mgi::DeferredAPI &api) {
+    using gpap::GpuMem;
+    const size_t kMem = size_t(9) << 20;
+    const int64_t own = (int64_t)MgiGpu::kBounceBytes + 16;
+    std::unique_ptr<MgiGpu> g;
+    CHECK(MgiGpu::open(api, kMem, &g) == GPAP_OK && g);
+    const size_t room = (size_t)((int64_t)kMem - own);
+    GpuMem a = 0, b = 0;
+    CHECK(g->alloc(room, &a) == GPAP_OK && a != 0);
+    CHECK(g->alloc(16, &b) == GPAP_ERR_MEMORY && b == 0);
+    CHECK(std::string(gpap_last_error()).find("budget") != std::string::npos);
+    g->free(a);
+    CHECK(g->alloc(room, &b) == GPAP_OK && b != 0);
+    g->free(b);
+    LOG(V2_INFO, "testMgiGpuBudgetIsHard: ok\n");
+}
+
 static void testMgiKnownAnswer(mgi::DeferredAPI &api) {
     gpap_formula *f = tinyFormula();
     std::unique_ptr<MgiGpu> g;
@@ -593,7 +613,8 @@ static std::vector<int> bigPayload() {
 
 // The job goes on without GPAP when GPAP cannot start: making the API throws (any exception: MGI's
 // kernel loader lets OpenCL's own escape), or the engine does not fit the memory -gpap-mem gives it
-// (1 MiB here; the default fits). Either way no later round tries again.
+// (9 MiB here, 1 MiB after the plug's own buffers, against a 1.4 MB formula; the default fits).
+// Either way no later round tries again.
 static void testGpapFailsOnce(mgi::DeferredAPI &api) {
     for (bool standard : {true, false}) {
         int asked = 0;
@@ -609,14 +630,14 @@ static void testGpapFailsOnce(mgi::DeferredAPI &api) {
         CHECK(asked == 1 && s.failed && !s.built && s.rounds == 0);
     }
     const std::vector<int> big = bigPayload();
-    for (int memMiB : {1, 2048}) {
+    for (int memMiB : {9, 2048}) {
         int made = 0;
         GpuClauseInterface g([&]() -> mgi::DeferredAPI & { made++; return api; }, gpapParams(true, memMiB), false);
         g.insertOriginalClauses(big.data(), big.size());
         InterfaceTestGpuClause::round(g);
         InterfaceTestGpuClause::round(g);
         const AlgoGPAP::Stats s = InterfaceTestGpuClause::gpap(g).stats();
-        if (memMiB == 1) CHECK(made == 1 && s.failed && !s.built && s.rounds == 0);
+        if (memMiB == 9) CHECK(made == 1 && s.failed && !s.built && s.rounds == 0);
         else CHECK(made == 1 && !s.failed && s.built && s.clauses == 120000 && s.rounds == 2);
     }
     LOG(V2_INFO, "testGpapFailsOnce: ok\n");
@@ -688,6 +709,7 @@ int main(int argc, char *argv[]) {
 
     mgi::DeferredAPI api = mgi::initMGI();
     testMgiGpuBasics(api);
+    testMgiGpuBudgetIsHard(api);
     testMgiKnownAnswer(api);
     testSharedPlug(api);
     testFormulaClausesFromPayload();

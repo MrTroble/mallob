@@ -26,7 +26,8 @@
 //    smallest kept buffer that fits and is at most twice the size asked. A new buffer is allocated
 //    up to a quarter larger than asked, so near sizes share a size class. The device memory held
 //    (deviceBytes) then grows only with the sizes seen, but it is not bounded by the budget: the
-//    grant counts the bytes asked for in use, not the rounding or the buffers kept.
+//    budget, which alloc() enforces and the grant reports, counts the bytes asked for in use, not the
+//    rounding or the buffers kept.
 //  * Without MALLOB_ASSERT, MGI ignores the errors its calls return. So run() refuses a launch MGI
 //    could not queue, and a launch that failed on the device fails the next transfer.
 //
