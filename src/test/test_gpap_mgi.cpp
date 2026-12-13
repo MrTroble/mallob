@@ -5,12 +5,15 @@
 // --compare also times the same probe sweeps on both plugs (compareSpeed).
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <gpap/gpap.h>
@@ -485,6 +488,55 @@ static void testFormulaClausesFromPayload() {
     LOG(V2_INFO, "testFormulaClausesFromPayload: ok\n");
 }
 
+// GpuApiSource makes MGI's API on the first get() and hands out the same one after, so a job that
+// never asks pays nothing. If making it throws, get() throws and the next get() tries again.
+static void testApiSourceMakesOnFirstUse(mgi::DeferredAPI &api) {
+    int made = 0;
+    GpuApiSource s([&]() -> mgi::DeferredAPI & { made++; return api; });
+    CHECK(made == 0);
+    CHECK(&s.get() == &api && &s.get() == &api && made == 1);
+    int asked = 0;
+    GpuApiSource f([&]() -> mgi::DeferredAPI & {
+        if (++asked == 1) throw std::runtime_error("no device");
+        return api;
+    });
+    bool threw = false;
+    try { f.get(); } catch (const std::runtime_error &) { threw = true; }
+    CHECK(threw && &f.get() == &api && asked == 2);
+    LOG(V2_INFO, "testApiSourceMakesOnFirstUse: ok\n");
+}
+
+// Sources that make their own APIs at the same time, as the preprocessing actors of
+// -mono-app=SATWITHPRE do, each get one, also when they are the process's first use of OpenCL.
+static void testApiSourcesMakeConcurrently() {
+    const int n = 8;
+    std::vector<std::unique_ptr<GpuApiSource>> sources;
+    for (int i = 0; i < n; i++) sources.emplace_back(new GpuApiSource(GpuApiSource::Make()));
+    std::atomic_int failed{0};
+    std::vector<std::thread> threads;
+    for (auto &s : sources)
+        threads.emplace_back([&s, &failed]() {
+            try {
+                s->get();
+            } catch (const std::exception &e) {
+                LOG(V1_WARN, "making MGI's API failed: %s\n", e.what());
+                failed++;
+            }
+        });
+    for (auto &t : threads) t.join();
+    CHECK(failed == 0);
+    LOG(V2_INFO, "testApiSourcesMakeConcurrently: ok\n");
+}
+
+// A GPAP build's GPU interface makes no API when the job is created: ReBaR, which needs one at once
+// and compiles a kernel, is not in a GPAP build.
+static void testInterfaceMakesNoApiWhenCreated(mgi::DeferredAPI &api) {
+    int made = 0;
+    GpuClauseInterface g([&]() -> mgi::DeferredAPI & { made++; return api; }, Parameters(), false);
+    CHECK(made == 0);
+    LOG(V2_INFO, "testInterfaceMakesNoApiWhenCreated: ok\n");
+}
+
 int main(int argc, char *argv[]) {
     MyMpi::init();
     Timer::init();
@@ -492,6 +544,8 @@ int main(int argc, char *argv[]) {
     Random::init(rand(), rand());
     Logger::init(0, V5_DEBG);
 
+    // First, before anything else opens OpenCL: the race is on the process's first use.
+    testApiSourcesMakeConcurrently();
     testOwnPlugKnownAnswer();
     testHookWithOwnPlug();
 
@@ -501,6 +555,8 @@ int main(int argc, char *argv[]) {
     testSharedPlug(api);
     testSharedClausesReachPreBuffer(api);
     testFormulaClausesFromPayload();
+    testApiSourceMakesOnFirstUse(api);
+    testInterfaceMakesNoApiWhenCreated(api);
 
     std::string dir = "instances";
     bool compare = false;

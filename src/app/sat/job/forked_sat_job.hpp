@@ -57,8 +57,7 @@ private:
     float _time_of_retraction_end = -1;
     float _retraction_round_duration = 0;
 
-    mgi::DeferredAPI deferredAPI; // TODO make this public if we want to use this in threads
-    GpuClauseInterface _gpu_clauses;
+    GpuClauseInterface _gpu_clauses; // makes the job's MGI API on first use
 
 public:
 

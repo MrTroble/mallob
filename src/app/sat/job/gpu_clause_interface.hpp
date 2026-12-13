@@ -17,20 +17,27 @@
 #include "app/sat/parse/serialized_formula_parser.hpp"
 #include "app/sat/job/algo_rebar.hpp"
 #include "app/sat/job/algo_gpap.hpp"
+#include "app/sat/job/gpu_api_source.hpp"
 
 class InterfaceTestGpuClause;
 
-// Manages data flow from and to the GPU.
-// Owned by ForkedSatJob (same life scope as the DeferredAPI object),
-// supplied to AnytimeSatClauseCommunicator by reference.
+// Manages data flow from and to the GPU, and makes the job's MGI API (GpuApiSource).
+// Owned by ForkedSatJob, supplied to AnytimeSatClauseCommunicator by reference.
 class GpuClauseInterface
 {
     friend InterfaceTestGpuClause;
 
 private:
+    GpuApiSource _api_source;
+#ifndef MALLOB_USE_GPAP
+    // ReBaR takes the API when the job is created and compiles its kernel. A GPAP build has no
+    // ReBaR, so it makes the API only when GPAP first needs the GPU.
     mgi::DeferredAPI &_mgi_api;
+#endif
     StaticClauseStore<true> _post_buffer;
+#ifndef MALLOB_USE_GPAP
     AlgoReBaR _rebar;
+#endif
     AlgoGPAP _gpap;
 
     const int _pageSize{65536};
@@ -38,16 +45,26 @@ private:
     bool _useBackgroundThreads = true;
 
 public:
-    GpuClauseInterface(mgi::DeferredAPI &mgiApi, const Parameters &params, bool useBackgroundThreads = true) : _mgi_api(mgiApi),
-                                                                                                               _post_buffer(params, false, 256, true, 1 << 20),
-                                                                                                               _rebar(mgiApi, params.verifyGPUResolvents()),
-                                                                                                               _gpap(mgiApi)
+    // `makeApi` hands out MGI's API when the GPU is first needed; empty, the interface makes its own.
+    GpuClauseInterface(GpuApiSource::Make makeApi, const Parameters &params, bool useBackgroundThreads = true) :
+        _api_source(std::move(makeApi)),
+#ifndef MALLOB_USE_GPAP
+        _mgi_api(_api_source.get()),
+#endif
+        _post_buffer(params, false, 256, true, 1 << 20),
+#ifndef MALLOB_USE_GPAP
+        _rebar(_mgi_api, params.verifyGPUResolvents()),
+#endif
+        _gpap([this]() -> mgi::DeferredAPI & { return _api_source.get(); })
     {
         this->_useBackgroundThreads = useBackgroundThreads;
         if (useBackgroundThreads)
             launchBackgroundThreads();
         LOG(V3_VERB, "Finished loading GPUClauseInterface\n");
     }
+    // An API made elsewhere (tests).
+    GpuClauseInterface(mgi::DeferredAPI &mgiApi, const Parameters &params, bool useBackgroundThreads = true) :
+        GpuClauseInterface([&mgiApi]() -> mgi::DeferredAPI & { return mgiApi; }, params, useBackgroundThreads) {}
     ~GpuClauseInterface()
     {
         if (_useBackgroundThreads)

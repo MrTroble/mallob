@@ -1,13 +1,16 @@
 #pragma once
 
+#include <functional>
+#include <vector>
+
 #include "mgi/DeferredAPI.hpp"
 
 class AlgoGPAP
 {
-    mgi::DeferredAPI &_mgi_api;
+    std::function<mgi::DeferredAPI &()> _mgi_api; // MGI's API, made when first asked for
 
 public:
-    AlgoGPAP(mgi::DeferredAPI &mgiApi) : _mgi_api(mgiApi)
+    AlgoGPAP(std::function<mgi::DeferredAPI &()> mgiApi) : _mgi_api(std::move(mgiApi))
     {
     }
 
