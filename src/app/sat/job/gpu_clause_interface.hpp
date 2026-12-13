@@ -117,6 +117,8 @@ public:
         if (compressed)
             parser.setCompressed();
         std::vector<int> clauses;
+        if (!compressed)
+            clauses.reserve(size);
         int lit;
         while (parser.getNextLiteral(lit))
             clauses.push_back(lit);

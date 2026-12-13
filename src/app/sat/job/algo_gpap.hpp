@@ -86,10 +86,12 @@ public:
     bool enabled() const { return _enabled; }
     Stats stats() const { return _stats; }
 
-    // The formula's clauses, zero-terminated.
+    // The formula's clauses, zero-terminated. Only the first counts: the engine is built over it, and
+    // a solver restart hands the same formula over again.
     void setFormula(std::vector<int> &&clauses)
     {
         auto lock = _mtx_formula.getLock();
+        if (_has_formula) return;
         _formula = std::move(clauses);
         _has_formula = true;
     }
@@ -179,29 +181,34 @@ private:
         _stats.apiSeconds = t1 - t0;
         if (_stop) return false;
         step = "reading the formula";
-        std::vector<int32_t> lits, lens;
-        int32_t vars = 0;
+        std::vector<int> formula;
         {
             auto lock = _mtx_formula.getLock();
-            int32_t len = 0;
-            for (int lit : _formula) {
-                if (lit != 0) {
-                    lits.push_back(lit);
-                    vars = std::max(vars, std::abs(lit));
-                    len++;
-                } else if (len > 0) { // an empty clause is left out: the solvers find it at once
-                    lens.push_back(len);
-                    len = 0;
-                }
-            }
-            std::vector<int>().swap(_formula); // the engine holds it from here
+            formula.swap(_formula); // the engine holds it from here
         }
+        std::vector<int32_t> lits, lens;
+        lits.reserve(formula.size());
+        lens.reserve(std::count(formula.begin(), formula.end(), 0));
+        int32_t vars = 0, len = 0;
+        for (int lit : formula) {
+            if (lit != 0) {
+                lits.push_back(lit);
+                vars = std::max(vars, std::abs(lit));
+                len++;
+            } else if (len > 0) { // an empty clause is left out: the solvers find it at once
+                lens.push_back(len);
+                len = 0;
+            }
+        }
+        std::vector<int>().swap(formula);
         step = "opening the GPU through MGI";
         if (MgiGpu::open(api, _mem_bytes, &_gpu) != GPAP_OK) return fail(step, gpap_last_error());
         step = "building the engine";
         gpap_status st = gpap_formula_from_clauses(vars, lits.data(), lens.data(), (int32_t) lens.size(), &_f);
         if (st == GPAP_OK) st = gpap::engine_create_on(_f, nullptr, _gpu->share(), &_e);
         if (st != GPAP_OK) return fail(step, gpap_last_error());
+        gpap_formula_free(_f); // the engine copied what it needs
+        _f = nullptr;
         _stats.buildSeconds = Timer::elapsedSeconds() - t1;
         _stats.vars = vars;
         _stats.clauses = (int64_t) lens.size();

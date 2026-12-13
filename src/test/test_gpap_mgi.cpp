@@ -465,6 +465,11 @@ public:
         auto lock = a._mtx_shared.getLock();
         return a._shared.size();
     }
+    // A copy of the formula, as clauses or as GPAP's formula, outside the engine.
+    static bool holdsFormula(AlgoGPAP &a) {
+        auto lock = a._mtx_formula.getLock();
+        return !a._formula.empty() || a._f != nullptr;
+    }
 };
 
 // GpuClauseInterface's friend (gpu_clause_interface.hpp): one round, and its GPAP.
@@ -714,6 +719,20 @@ static void testGpapBuildsConcurrently() {
     LOG(V2_INFO, "testGpapBuildsConcurrently: ok\n");
 }
 
+// The engine keeps what it needs of the formula, so once it is built AlgoGPAP holds no copy, and a
+// formula handed over again (a solver restart hands it over again) is not kept either.
+static void testGpapKeepsNoFormulaCopy(mgi::DeferredAPI &api) {
+    int made = 0;
+    AlgoGPAP a([&]() -> mgi::DeferredAPI & { made++; return api; }, true, size_t(2048) << 20);
+    a.setFormula(std::vector<int>(kPayload));
+    a.round();
+    CHECK(a.stats().built && !InterfaceTestAlgoGPAP::holdsFormula(a));
+    a.setFormula(std::vector<int>(kPayload));
+    a.round();
+    CHECK(made == 1 && a.stats().clauses == 3 && !InterfaceTestAlgoGPAP::holdsFormula(a));
+    LOG(V2_INFO, "testGpapKeepsNoFormulaCopy: ok\n");
+}
+
 int main(int argc, char *argv[]) {
     MyMpi::init();
     Timer::init();
@@ -741,6 +760,7 @@ int main(int argc, char *argv[]) {
     testGpapFailsOnce(api);
     testGpapBuildsConcurrently();
     testGpapStopBeforeBuild(api);
+    testGpapKeepsNoFormulaCopy(api);
     testInterfaceStopsWithoutWaiting(api);
 
     std::string dir = "instances";
