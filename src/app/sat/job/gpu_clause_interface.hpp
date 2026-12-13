@@ -14,6 +14,7 @@
 #include "util/logger.hpp"
 #include "util/sys/thread_pool.hpp"
 #include "app/sat/data/environmental_clause_store.hpp"
+#include "app/sat/parse/serialized_formula_parser.hpp"
 #include "app/sat/job/algo_rebar.hpp"
 #include "app/sat/job/algo_gpap.hpp"
 
@@ -62,10 +63,25 @@ public:
 #endif
     }
 
-    // Called from MPI (sharing) side
-    void insertOriginalClauses(const int *begin, size_t size)
+    // Called from MPI (sharing) side: the formula's serialized payload (compressed with -cf)
+    void insertOriginalClauses(const int *begin, size_t size, bool compressed = false)
     {
-        insertClausesFromSharing(begin, size);
+        const std::vector<int> clauses = formulaClauses(begin, size, compressed);
+        insertClausesFromSharing(clauses.data(), clauses.size());
+    }
+
+    // The clauses of a formula's serialized payload, zero-terminated: an incremental job's payload
+    // follows them with its assumptions, and -cf compresses it.
+    static std::vector<int> formulaClauses(const int *begin, size_t size, bool compressed)
+    {
+        SerializedFormulaParser parser(Logger::getMainInstance(), begin, size);
+        if (compressed)
+            parser.setCompressed();
+        std::vector<int> clauses;
+        int lit;
+        while (parser.getNextLiteral(lit))
+            clauses.push_back(lit);
+        return clauses;
     }
 
     // Called from MPI (sharing) side; variant for sharing buffer. A sharing buffer holds its

@@ -16,6 +16,7 @@
 #include <gpap/gpap.h>
 #include <gpap/gpu_api.hpp>
 
+#include "app/sat/data/formula_compressor.hpp"
 #include "app/sat/gpap/mgi_gpu.hpp"
 #include "app/sat/job/gpu_clause_interface.hpp"
 #include "app/sat/sharing/buffer/buffer_builder.hpp"
@@ -470,6 +471,20 @@ static void testSharedClausesReachPreBuffer(mgi::DeferredAPI &api) {
     LOG(V2_INFO, "testSharedClausesReachPreBuffer: ok\n");
 }
 
+// Only the formula's clauses reach the GPU: an incremental job's payload follows them with INT32_MAX
+// and its assumptions, and -cf (compress-formula) compresses the payload.
+static void testFormulaClausesFromPayload() {
+    const std::vector<int> payload = {1, 2, 0, -2, 3, 0, INT32_MAX, 3, 0};
+    CHECK(sortedClauses(GpuClauseInterface::formulaClauses(payload.data(), payload.size(), false)) ==
+          std::vector<std::vector<int>>({{-2, 3}, {1, 2}}));
+    const std::vector<int> lits = {1, 2, 0, -2, 3, 0, -3, 4, 5, 0}, assumptions = {3};
+    auto out = FormulaCompressor::compress(lits.data(), lits.size(), assumptions.data(), assumptions.size());
+    const std::vector<int> compressed = out.extract();
+    CHECK(sortedClauses(GpuClauseInterface::formulaClauses(compressed.data(), compressed.size(), true)) ==
+          std::vector<std::vector<int>>({{-3, 4, 5}, {-2, 3}, {1, 2}}));
+    LOG(V2_INFO, "testFormulaClausesFromPayload: ok\n");
+}
+
 int main(int argc, char *argv[]) {
     MyMpi::init();
     Timer::init();
@@ -485,6 +500,7 @@ int main(int argc, char *argv[]) {
     testMgiKnownAnswer(api);
     testSharedPlug(api);
     testSharedClausesReachPreBuffer(api);
+    testFormulaClausesFromPayload();
 
     std::string dir = "instances";
     bool compare = false;
