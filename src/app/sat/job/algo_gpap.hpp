@@ -154,16 +154,31 @@ private:
             auto lock = _mtx_formula.getLock();
             if (!_has_formula) return false;
         }
-        const float t0 = Timer::elapsedSeconds();
-        mgi::DeferredAPI *api = nullptr;
+        // Anything thrown while GPAP starts ends GPAP for this job, not the process: MGI's kernel
+        // loader lets OpenCL's exceptions through, and a large formula's copies may not fit in memory.
+        const char *step = "making MGI's API";
         try {
-            api = &_mgi_api();
+            return startEngine(step);
         } catch (const std::exception &e) {
-            return fail("making MGI's API", e.what());
+            return fail(step, e.what());
+        } catch (...) {
+            return fail(step, "an exception that is not a std::exception");
         }
+#else
+        return false;
+#endif
+    }
+
+#ifdef MALLOB_USE_GPAP
+    // buildEngine's steps; `step` names the one under way.
+    bool startEngine(const char *&step)
+    {
+        const float t0 = Timer::elapsedSeconds();
+        mgi::DeferredAPI &api = _mgi_api();
         const float t1 = Timer::elapsedSeconds();
         _stats.apiSeconds = t1 - t0;
         if (_stop) return false;
+        step = "reading the formula";
         std::vector<int32_t> lits, lens;
         int32_t vars = 0;
         {
@@ -181,10 +196,12 @@ private:
             }
             std::vector<int>().swap(_formula); // the engine holds it from here
         }
-        if (MgiGpu::open(*api, _mem_bytes, &_gpu) != GPAP_OK) return fail("opening the GPU through MGI", gpap_last_error());
+        step = "opening the GPU through MGI";
+        if (MgiGpu::open(api, _mem_bytes, &_gpu) != GPAP_OK) return fail(step, gpap_last_error());
+        step = "building the engine";
         gpap_status st = gpap_formula_from_clauses(vars, lits.data(), lens.data(), (int32_t) lens.size(), &_f);
         if (st == GPAP_OK) st = gpap::engine_create_on(_f, nullptr, _gpu->share(), &_e);
-        if (st != GPAP_OK) return fail("building the engine", gpap_last_error());
+        if (st != GPAP_OK) return fail(step, gpap_last_error());
         _stats.buildSeconds = Timer::elapsedSeconds() - t1;
         _stats.vars = vars;
         _stats.clauses = (int64_t) lens.size();
@@ -194,10 +211,8 @@ private:
             (long long) _stats.clauses, _stats.vars, _stats.buildSeconds, _stats.apiSeconds,
             (long long) (_stats.deviceBytes >> 20));
         return true;
-#else
-        return false;
-#endif
     }
+#endif
 
     bool fail(const char *what, const char *why)
     {

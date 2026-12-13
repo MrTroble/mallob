@@ -591,13 +591,17 @@ static std::vector<int> bigPayload() {
     return payload;
 }
 
-// The job goes on without GPAP when GPAP cannot start: making the API fails, or the engine does not
-// fit the memory -gpap-mem gives it (1 MiB here; the default fits). Either way no later round tries again.
+// The job goes on without GPAP when GPAP cannot start: making the API throws (any exception: MGI's
+// kernel loader lets OpenCL's own escape), or the engine does not fit the memory -gpap-mem gives it
+// (1 MiB here; the default fits). Either way no later round tries again.
 static void testGpapFailsOnce(mgi::DeferredAPI &api) {
-    {
+    for (bool standard : {true, false}) {
         int asked = 0;
-        GpuClauseInterface g([&]() -> mgi::DeferredAPI & { asked++; throw std::runtime_error("no device"); },
-                             gpapParams(true), false);
+        GpuClauseInterface g([&]() -> mgi::DeferredAPI & {
+            asked++;
+            if (standard) throw std::runtime_error("no device");
+            throw 42;
+        }, gpapParams(true), false);
         g.insertOriginalClauses(kPayload.data(), kPayload.size());
         InterfaceTestGpuClause::round(g);
         InterfaceTestGpuClause::round(g);
