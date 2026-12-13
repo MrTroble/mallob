@@ -17,12 +17,9 @@ mallob process
      └─ MgiGpu  ←  GPAP engine
 ```
 
-GPAP reaches the GPU only through one interface, `gpap::Gpu` (GPAP's `<gpap/gpu_api.hpp>`):
-allocate, copy, read back, run a kernel, report memory. GPAP ships a CUDA and an OpenCL
-implementation of it. `MgiGpu` ([src/app/sat/gpap/mgi_gpu.hpp](../src/app/sat/gpap/mgi_gpu.hpp))
-implements it on MGI. A host opens one with `MgiGpu::open` and passes it to
-`gpap::engine_create_on`, which returns an ordinary GPAP engine; GPAP needs nothing else from
-mallob.
+GPAP reaches the GPU only through `gpap::Gpu` (`<gpap/gpu_api.hpp>`): allocate, copy, read back, run
+a kernel, report memory. [`MgiGpu`](../src/app/sat/gpap/mgi_gpu.hpp) implements it on MGI, and
+`gpap::engine_create_on` turns one into an ordinary GPAP engine; GPAP needs nothing else from mallob.
 
 - **Kernels.** `MgiGpu` loads GPAP's OpenCL kernel file, `bcp.cl`, with MGI's kernel loader and
   runs each kernel as an MGI task. Launch sizes and argument layout follow GPAP's launch rules
@@ -35,6 +32,20 @@ mallob.
   tasks. So each launch waits for the previous one, and each transfer waits for the last launch.
 - **Transfers.** Host copies go through one persistent 8 MiB host-visible buffer, because MGI's
   direct reads and writes of device memory leave a staging buffer behind each time.
+
+## In mallob
+
+`-gpap=1` (in a `MALLOB_USE_GPAP=1` build) gives each SAT job one GPAP engine over its formula. The
+job's [`GpuClauseInterface`](../src/app/sat/job/gpu_clause_interface.hpp) runs a round every second:
+the first round after the formula arrives makes the job's MGI API, opens `MgiGpu` with `-gpap-mem` MiB
+and builds the engine, and every round [`AlgoGPAP`](../src/app/sat/job/algo_gpap.hpp) takes the
+clauses that sharing brought since the last one. No algorithm uses them yet: this is the base that
+algorithms build on. With `-gpap=0`, the default, the job never makes an MGI API. If GPAP cannot start
+(no device, or an engine larger than `-gpap-mem`), the job logs why and goes on without it.
+
+The log shows the start-up cost: `[GPAP] engine of <n> clauses over <v> variables built in <s> s
+(MGI's API <s> s)`. MGI makes its context over every visible GPU and compiles the kernels for each,
+so let mallob see only the GPU it should use (`CUDA_VISIBLE_DEVICES`).
 
 ## Build
 
@@ -51,10 +62,9 @@ MGI loads kernels at run time from the build directory: CMake copies MGI's and G
 `<build>/mgi_kernel` and `<build>/gpap_kernel`, and `MALLOB_SUBPROC_DISPATCH_PATH` must name the
 build directory (the presets set it).
 
-Without a vendor OpenCL driver (for example on WSL2, where NVIDIA ships none), PoCL's CUDA driver
-works. In a GPAP checkout (for example `build/linux-release-gpu/_deps/gpap-src`), run
-`scripts/setup_opencl.sh cuda` once, then `source <(scripts/setup_opencl.sh env)` in the shell
-that runs mallob.
+Without a vendor OpenCL driver (WSL2 has none from NVIDIA), use PoCL's CUDA driver: in GPAP's checkout
+(`build/linux-release-gpu/_deps/gpap-src`) run `scripts/setup_opencl.sh cuda` once, then
+`source <(scripts/setup_opencl.sh env)` in the shell that runs mallob.
 
 ## Test
 
@@ -63,8 +73,9 @@ build/linux-release-gpu/test_gpap_mgi             # from the repository root
 build/linux-release-gpu/test_gpap_mgi --compare   # also times both plugs on the same sweeps
 ```
 
-[src/test/test_gpap_mgi.cpp](../src/test/test_gpap_mgi.cpp) checks `MgiGpu` on its own
-(transfers larger than its bounce buffer, offsets, launches, the memory it grants) and on a small
-formula with known answers. It then runs GPAP on `MgiGpu` and on GPAP's own OpenCL plug over 7
-formulas from `instances/`, and requires the same results from both: the same mined clauses on
-each of GPAP's propagation kernels, and the same vivified clauses under each vivification rule.
+[src/test/test_gpap_mgi.cpp](../src/test/test_gpap_mgi.cpp) checks:
+- `MgiGpu` on its own (transfers past its bounce buffer, offsets, launches, the memory it grants);
+- GPAP on `MgiGpu` against GPAP's own OpenCL plug on 7 formulas from `instances/`, requiring the
+  same mined and vivified clauses;
+- the job's side: the API made on first use, one at a time; the engine built once over the
+  formula's clauses; each shared clause taken once; and a job's end that does not wait for a round.
