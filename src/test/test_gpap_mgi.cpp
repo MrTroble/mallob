@@ -438,10 +438,18 @@ static void compareSpeed(mgi::DeferredAPI &api, const std::string &dir) {
                 "create: engine creation, MGI's includes compiling bcp.cl\n", reps);
 }
 
-// GpuClauseInterface's friend (gpu_clause_interface.hpp): what its pre-buffer would hand the GPU.
+// AlgoGPAP's friend (algo_gpap.hpp): the shared literals the next round would take.
+class InterfaceTestAlgoGPAP {
+public:
+    static size_t waiting(AlgoGPAP &a) {
+        auto lock = a._mtx_shared.getLock();
+        return a._shared.size();
+    }
+};
+
+// GpuClauseInterface's friend (gpu_clause_interface.hpp): one round, and its GPAP.
 class InterfaceTestGpuClause {
 public:
-    static std::vector<int> selection(GpuClauseInterface &g, int maxLits) { return g._pre_buffer.getSelection(maxLits); }
     static void round(GpuClauseInterface &g) { g.prepareGpuCall(); }
     static AlgoGPAP &gpap(GpuClauseInterface &g) { return g._gpap; }
 };
@@ -458,24 +466,6 @@ static std::vector<std::vector<int>> sortedClauses(const std::vector<int> &lits)
     for (auto &c : clauses) std::sort(c.begin(), c.end());
     std::sort(clauses.begin(), clauses.end());
     return clauses;
-}
-
-// Clauses from sharing reach the GPU's pre-buffer as clauses (with -gpap=1: without it a GPAP build
-// keeps none). A sharing buffer holds its clauses back to back, while the pre-buffer ends each one with a 0.
-static void testSharedClausesReachPreBuffer(mgi::DeferredAPI &api) {
-    Parameters params;
-    params.gpap.set(true);
-    GpuClauseInterface g(api, params, false);
-    std::vector<int> c1 = {1, 2}, c2 = {-2, 3}, c3 = {-3, 4, 5};
-    BufferBuilder builder(-1, 256, false);
-    CHECK(builder.append(Mallob::Clause(c1.data(), 2, 2)) && builder.append(Mallob::Clause(c2.data(), 2, 2)) &&
-          builder.append(Mallob::Clause(c3.data(), 3, 3)));
-    std::vector<int> buffer = builder.extractBuffer();
-    BufferReader reader(buffer.data(), buffer.size(), 256, false);
-    g.insertClausesFromSharing(reader);
-    CHECK(sortedClauses(InterfaceTestGpuClause::selection(g, 1000)) ==
-          std::vector<std::vector<int>>({{-3, 4, 5}, {-2, 3}, {1, 2}}));
-    LOG(V2_INFO, "testSharedClausesReachPreBuffer: ok\n");
 }
 
 // Only the formula's clauses reach the GPU: an incremental job's payload follows them with INT32_MAX
@@ -565,7 +555,7 @@ static void testGpapOffStaysIdle(mgi::DeferredAPI &api) {
     GpuClauseInterface g([&]() -> mgi::DeferredAPI & { made++; return api; }, gpapParams(false), false);
     g.insertOriginalClauses(kPayload.data(), kPayload.size());
     shareTwoClauses(g);
-    CHECK(InterfaceTestGpuClause::selection(g, 1000).empty());
+    CHECK(InterfaceTestAlgoGPAP::waiting(InterfaceTestGpuClause::gpap(g)) == 0);
     InterfaceTestGpuClause::round(g);
     const AlgoGPAP::Stats s = InterfaceTestGpuClause::gpap(g).stats();
     CHECK(made == 0 && !s.built && !s.failed && s.rounds == 0);
@@ -634,7 +624,8 @@ static void testGpapStopBeforeBuild(mgi::DeferredAPI &api) {
     AlgoGPAP a([&]() -> mgi::DeferredAPI & { made++; return api; }, true, size_t(2048) << 20);
     a.setFormula(std::vector<int>(kPayload));
     a.requestStop();
-    a.pushClausesToGpu(mgi::span<const int>(kPayload));
+    a.takeShared(kPayload.data(), kPayload.size());
+    a.round();
     CHECK(made == 0 && !a.stats().built && a.stats().rounds == 0);
     LOG(V2_INFO, "testGpapStopBeforeBuild: ok\n");
 }
@@ -654,6 +645,30 @@ static void testInterfaceStopsWithoutWaiting(mgi::DeferredAPI &api) {
     LOG(V2_INFO, "testInterfaceStopsWithoutWaiting: ok\n");
 }
 
+// GPAP's rounds take the clauses that sharing brought since the last round, each once and as
+// clauses (a sharing buffer holds them back to back; GPAP gets each ended by a 0). MGI's pre-buffer,
+// which ReBaR reads, keeps every clause ever shared and searches them all under a lock that
+// sharing's insert waits on: with GPAP's rounds reading it, mallob's main thread stalled 50-160 ms.
+static void testGpapTakesSharedClausesOnce(mgi::DeferredAPI &api) {
+    GpuClauseInterface g(api, gpapParams(true), false);
+    g.insertOriginalClauses(kPayload.data(), kPayload.size());
+    InterfaceTestGpuClause::round(g);   // builds the engine
+    std::vector<int> c1 = {1, 2}, c2 = {-2, 3}, c3 = {-3, 4, 5};
+    BufferBuilder builder(-1, 256, false);
+    CHECK(builder.append(Mallob::Clause(c1.data(), 2, 2)) && builder.append(Mallob::Clause(c2.data(), 2, 2)) &&
+          builder.append(Mallob::Clause(c3.data(), 3, 3)));
+    std::vector<int> buffer = builder.extractBuffer();
+    BufferReader reader(buffer.data(), buffer.size(), 256, false);
+    g.insertClausesFromSharing(reader);
+    InterfaceTestGpuClause::round(g);
+    AlgoGPAP::Stats s = InterfaceTestGpuClause::gpap(g).stats();
+    CHECK(s.rounds == 2 && s.sharedClauses == 3 && s.sharedLits == 7);
+    InterfaceTestGpuClause::round(g);   // nothing came since
+    s = InterfaceTestGpuClause::gpap(g).stats();
+    CHECK(s.rounds == 3 && s.sharedClauses == 3 && s.sharedLits == 7);
+    LOG(V2_INFO, "testGpapTakesSharedClausesOnce: ok\n");
+}
+
 int main(int argc, char *argv[]) {
     MyMpi::init();
     Timer::init();
@@ -671,12 +686,12 @@ int main(int argc, char *argv[]) {
     testMgiGpuBasics(api);
     testMgiKnownAnswer(api);
     testSharedPlug(api);
-    testSharedClausesReachPreBuffer(api);
     testFormulaClausesFromPayload();
     testApiSourceMakesOnFirstUse(api);
     testInterfaceMakesNoApiWhenCreated(api);
     testGpapOffStaysIdle(api);
     testGpapBuildsEngineOnce(api);
+    testGpapTakesSharedClausesOnce(api);
     testGpapFailsOnce(api);
     testGpapStopBeforeBuild(api);
     testInterfaceStopsWithoutWaiting(api);
