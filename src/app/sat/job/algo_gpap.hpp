@@ -1,27 +1,197 @@
 #pragma once
 
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
 #include <functional>
+#include <stdexcept>
 #include <vector>
 
 #include "mgi/DeferredAPI.hpp"
+#include "util/logger.hpp"
+#include "util/sys/threading.hpp"
+#include "util/sys/timer.hpp"
 
+#ifdef MALLOB_USE_GPAP
+#include <memory>
+
+#include <gpap/gpap.h>
+#include <gpap/gpu_api.hpp>
+
+#include "app/sat/gpap/mgi_gpu.hpp"
+#endif
+
+// GPAP (github.com/yogevshalmon/gpap) in mallob's GPU clause interface (gpu_clause_interface.hpp):
+// one GPAP engine per job, built over the job's formula on the GPU through MGI (MgiGpu). -gpap=1
+// turns it on in a MALLOB_USE_GPAP build; otherwise it does nothing.
+//
+// This is the integration's base: the engine is built once and kept, and each round hands over the
+// clauses that sharing brought, but no algorithm uses them yet. A round only counts them, and
+// pullResolveFromGPU returns nothing. An algorithm goes into pushClausesToGpu, and what it returns
+// goes out through pullResolveFromGPU.
+//
+// The interface's round thread makes every GPAP and MGI call, since neither is thread-safe;
+// setFormula and requestStop only hand over.
 class AlgoGPAP
 {
-    std::function<mgi::DeferredAPI &()> _mgi_api; // MGI's API, made when first asked for
-
 public:
-    AlgoGPAP(std::function<mgi::DeferredAPI &()> mgiApi) : _mgi_api(std::move(mgiApi))
+    // What the rounds did. Read it when no round runs (the tests; the log at the job's end).
+    struct Stats {
+        double apiSeconds = 0;   // making MGI's API (an OpenCL context)
+        double buildSeconds = 0; // opening the GPU through MGI and building the engine
+        int32_t vars = 0;        // the formula's variables and clauses, as the engine holds them
+        int64_t clauses = 0;
+        int64_t deviceBytes = 0; // what MGI holds on the GPU for the engine
+        bool built = false;      // the engine is up
+        bool failed = false;     // making the API, opening the GPU or the build failed: no more tries
+        int64_t rounds = 0, sharedClauses = 0, sharedLits = 0; // rounds with the engine up, and what they took
+    };
+
+    // mgiApi hands out MGI's API, asked for once the formula is there and a round needs the GPU.
+    // memBytes is the GPU memory the engine may use (-gpap-mem).
+    AlgoGPAP(std::function<mgi::DeferredAPI &()> mgiApi, bool enabled, size_t memBytes) :
+        _mgi_api(std::move(mgiApi)), _enabled(enabled && built()), _mem_bytes(memBytes)
     {
+        if (enabled && !built())
+            LOG(V1_WARN, "[GPAP] -gpap=1 needs a build with MALLOB_USE_GPAP=1: GPAP stays off\n");
+    }
+    // An API made elsewhere (tests).
+    AlgoGPAP(mgi::DeferredAPI &mgiApi, bool enabled, size_t memBytes) :
+        AlgoGPAP(std::function<mgi::DeferredAPI &()>([&mgiApi]() -> mgi::DeferredAPI & { return mgiApi; }),
+                 enabled, memBytes) {}
+    ~AlgoGPAP()
+    {
+        if (_stats.built)
+            LOG(V2_INFO, "[GPAP] %lld rounds took %lld shared clauses (%lld literals)\n", (long long) _stats.rounds,
+                (long long) _stats.sharedClauses, (long long) _stats.sharedLits);
+#ifdef MALLOB_USE_GPAP
+        gpap_engine_free(_e);
+        gpap_formula_free(_f);
+#endif
     }
 
-    // DIMACS CNF input
-    inline void pushClausesToGpu(mgi::span<const int> values) {
+    // Whether this build has GPAP.
+    static constexpr bool built()
+    {
+#ifdef MALLOB_USE_GPAP
+        return true;
+#else
+        return false;
+#endif
+    }
+    bool enabled() const { return _enabled; }
+    Stats stats() const { return _stats; }
 
+    // The formula's clauses, zero-terminated.
+    void setFormula(std::vector<int> &&clauses)
+    {
+        auto lock = _mtx_formula.getLock();
+        _formula = std::move(clauses);
+        _has_formula = true;
+    }
+    // The job is over: a round that has not begun making the API or building the engine leaves it,
+    // and later rounds do nothing (GpuClauseInterface::stopBackgroundThreads).
+    void requestStop() { _stop = true; }
+
+    // One round, with the clauses that sharing brought, zero-terminated. The first round after the
+    // formula came opens the GPU and builds the engine.
+    inline void pushClausesToGpu(mgi::span<const int> clauses)
+    {
+        if (!_enabled || _stop || _stats.failed) return;
+        if (!_stats.built && !buildEngine()) return;
+        _stats.rounds++;
+        for (int lit : clauses) {
+            if (lit == 0) _stats.sharedClauses++;
+            else _stats.sharedLits++;
+        }
     }
 
-    // DIMACS CNF output
-    inline std::vector<int> pullResolveFromGPU()
+    // What the rounds found, zero-terminated: nothing yet.
+    inline std::vector<int> pullResolveFromGPU() { return {}; }
+
+private:
+    std::function<mgi::DeferredAPI &()> _mgi_api;
+    const bool _enabled;
+    const size_t _mem_bytes;
+    std::atomic_bool _stop{false};
+    Stats _stats;
+
+    Mutex _mtx_formula;
+    std::vector<int> _formula; // until the engine is built
+    bool _has_formula = false;
+
+#ifdef MALLOB_USE_GPAP
+    std::unique_ptr<MgiGpu> _gpu;
+    gpap_formula *_f = nullptr;
+    gpap_engine *_e = nullptr;
+#endif
+
+    // False until the engine is up: the formula has not come, the job stopped, or the build failed
+    // (then _stats.failed, and the job goes on without GPAP).
+    bool buildEngine()
     {
-        return {};
+#ifdef MALLOB_USE_GPAP
+        {
+            auto lock = _mtx_formula.getLock();
+            if (!_has_formula) return false;
+        }
+        const float t0 = Timer::elapsedSeconds();
+        mgi::DeferredAPI *api = nullptr;
+        try {
+            api = &_mgi_api();
+        } catch (const std::exception &e) {
+            return fail("making MGI's API", e.what());
+        }
+        const float t1 = Timer::elapsedSeconds();
+        _stats.apiSeconds = t1 - t0;
+        if (_stop) return false;
+        std::vector<int32_t> lits, lens;
+        int32_t vars = 0;
+        {
+            auto lock = _mtx_formula.getLock();
+            int32_t len = 0;
+            for (int lit : _formula) {
+                if (lit != 0) {
+                    lits.push_back(lit);
+                    vars = std::max(vars, std::abs(lit));
+                    len++;
+                } else if (len > 0) { // an empty clause is left out: the solvers find it at once
+                    lens.push_back(len);
+                    len = 0;
+                }
+            }
+            std::vector<int>().swap(_formula); // the engine holds it from here
+        }
+        if (MgiGpu::open(*api, _mem_bytes, &_gpu) != GPAP_OK) return fail("opening the GPU through MGI", gpap_last_error());
+        gpap_status st = gpap_formula_from_clauses(vars, lits.data(), lens.data(), (int32_t) lens.size(), &_f);
+        if (st == GPAP_OK) st = gpap::engine_create_on(_f, nullptr, _gpu->share(), &_e);
+        if (st != GPAP_OK) return fail("building the engine", gpap_last_error());
+        _stats.buildSeconds = Timer::elapsedSeconds() - t1;
+        _stats.vars = vars;
+        _stats.clauses = (int64_t) lens.size();
+        _stats.deviceBytes = _gpu->deviceBytes();
+        _stats.built = true;
+        LOG(V2_INFO, "[GPAP] engine of %lld clauses over %d variables built in %.2f s (MGI's API %.2f s); %lld MiB on the GPU\n",
+            (long long) _stats.clauses, _stats.vars, _stats.buildSeconds, _stats.apiSeconds,
+            (long long) (_stats.deviceBytes >> 20));
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    bool fail(const char *what, const char *why)
+    {
+        LOG(V1_WARN, "[GPAP] %s failed, so the job goes on without GPAP: %s\n", what, why);
+#ifdef MALLOB_USE_GPAP
+        gpap_engine_free(_e);
+        gpap_formula_free(_f);
+        _e = nullptr;
+        _f = nullptr;
+        _gpu.reset();
+#endif
+        _stats.failed = true;
+        return false;
     }
 };

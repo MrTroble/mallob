@@ -55,7 +55,8 @@ public:
 #ifndef MALLOB_USE_GPAP
         _rebar(_mgi_api, params.verifyGPUResolvents()),
 #endif
-        _gpap([this]() -> mgi::DeferredAPI & { return _api_source.get(); })
+        _gpap([this]() -> mgi::DeferredAPI & { return _api_source.get(); }, params.gpap(),
+              size_t(params.gpapMem()) << 20)
     {
         this->_useBackgroundThreads = useBackgroundThreads;
         if (useBackgroundThreads)
@@ -80,11 +81,17 @@ public:
 #endif
     }
 
-    // Called from MPI (sharing) side: the formula's serialized payload (compressed with -cf)
+    // Called from MPI (sharing) side: the formula's serialized payload (compressed with -cf).
+    // GPAP's engine holds the formula; ReBaR takes it with the shared clauses.
     void insertOriginalClauses(const int *begin, size_t size, bool compressed = false)
     {
+#ifdef MALLOB_USE_GPAP
+        if (_gpap.enabled())
+            _gpap.setFormula(formulaClauses(begin, size, compressed));
+#else
         const std::vector<int> clauses = formulaClauses(begin, size, compressed);
         insertClausesFromSharing(clauses.data(), clauses.size());
+#endif
     }
 
     // The clauses of a formula's serialized payload, zero-terminated: an incremental job's payload
@@ -105,6 +112,10 @@ public:
     // clauses back to back, while the pre-buffer ends each one with a 0.
     void insertClausesFromSharing(BufferReader &reader)
     {
+#ifdef MALLOB_USE_GPAP
+        if (!_gpap.enabled())
+            return;
+#endif
         std::vector<int> clauses;
         size_t nbAdded = 0;
 
@@ -148,6 +159,10 @@ private:
     {
         if (!canUseGPU())
             return;
+#ifdef MALLOB_USE_GPAP
+        if (!_gpap.enabled())
+            return;
+#endif
         _fut_pre = ProcessWideThreadPool::get().addTask([&]()
                                                         { runPrepareGpuCalls(); });
         _fut_post = ProcessWideThreadPool::get().addTask([&]()
@@ -166,18 +181,21 @@ private:
     {
         while (!_terminate)
         {
-            // Occasionally prepare a page of cohesive clauses
-            // from the prebuffer and forward it to the GPU.
-            const auto &clauses = _pre_buffer.getSelection(_pageSize);
-            #ifdef MALLOB_USE_GPAP
-            _gpap.pushClausesToGpu(mgi::span<const int>(clauses));
-            #else
-            _rebar.pushClausesToGpu(mgi::span<const int>(clauses));
-            #endif
-            
+            prepareGpuCall();
+
             // TODO find a better periodicity / trigger
             usleep(1000 * 1000); // 1s
         }
+    }
+    // One round: a page of cohesive clauses from the pre-buffer to the GPU.
+    void prepareGpuCall()
+    {
+        const auto &clauses = _pre_buffer.getSelection(_pageSize);
+#ifdef MALLOB_USE_GPAP
+        _gpap.pushClausesToGpu(mgi::span<const int>(clauses));
+#else
+        _rebar.pushClausesToGpu(mgi::span<const int>(clauses));
+#endif
     }
     void runProcessGpuResults()
     {
