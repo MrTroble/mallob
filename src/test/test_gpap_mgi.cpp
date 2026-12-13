@@ -681,13 +681,18 @@ static void testInterfaceStopsWithoutWaiting(mgi::DeferredAPI &api) {
         CHECK(Timer::elapsedSeconds() - t0 < 0.2);
     }
     {
-        GpuClauseInterface g([&]() -> mgi::DeferredAPI & { usleep(1000 * 1000); return api; }, gpapParams(true), true);
+        std::atomic_int made{0};
+        GpuClauseInterface g([&]() -> mgi::DeferredAPI & {
+            made++;
+            usleep(1000 * 1000);
+            return api;
+        }, gpapParams(true), true);
         g.insertOriginalClauses(kPayload.data(), kPayload.size());
-        usleep(200 * 1000);   // the round thread is making the API
+        while (made == 0) usleep(1000);   // the round thread is making the API (its next round)
         const float t0 = Timer::elapsedSeconds();
         CHECK(!g.stopBackgroundThreads() && Timer::elapsedSeconds() - t0 < 0.05);
         while (!g.stopBackgroundThreads()) usleep(1000);
-        CHECK(Timer::elapsedSeconds() - t0 < 1.5 && !InterfaceTestGpuClause::gpap(g).stats().built);
+        CHECK(Timer::elapsedSeconds() - t0 < 1.5 && made == 1 && !InterfaceTestGpuClause::gpap(g).stats().built);
     }
     LOG(V2_INFO, "testInterfaceStopsWithoutWaiting: ok\n");
 }

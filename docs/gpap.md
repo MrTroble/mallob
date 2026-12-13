@@ -26,8 +26,8 @@ a kernel, report memory. [`MgiGpu`](../src/app/sat/gpap/mgi_gpu.hpp) implements 
   (`<gpap/opencl_launch.hpp>`), the same rules as GPAP's own OpenCL plug.
 - **Memory.** `MgiGpu` gets a memory budget when it is opened. It reports the budget to GPAP as a
   grant (`GpuMemory::GRANT`), less what it holds, and GPAP sizes its batches to fit. It refuses a
-  buffer larger than the budget or 1 GiB with an error GPAP reports, because MGI aborts the
-  process on a failed allocation.
+  buffer that would put what it holds past the budget, or one larger than 1 GiB, with an error GPAP
+  reports, because MGI aborts the process on a failed allocation.
 - **Ordering.** MGI's queue may run tasks out of order, and its transfers do not wait for queued
   tasks. So each launch waits for the previous one, and each transfer waits for the last launch.
 - **Transfers.** Host copies go through one persistent 8 MiB host-visible buffer, because MGI's
@@ -46,7 +46,7 @@ algorithms build on. With `-gpap=0`, the default, the job never makes an MGI API
 The log shows the start-up cost: `[GPAP] engine of <n> clauses over <v> variables built in <s> s
 (MGI's API <s> s)`. MGI makes its context over every visible GPU and compiles the kernels for each,
 so let mallob see only the GPU it should use (`CUDA_VISIBLE_DEVICES`). Known limits:
-- Each MPI process that runs part of a job builds its own engine, and `-gpap-mem` holds per process.
+- Each MPI process that runs part of a job builds its own engine, with its own `-gpap-mem`.
 - MGI never releases memory (its `freeObj` retains), so a job's buffers and OpenCL context stay on
   the GPU until the process ends: a process that runs many GPAP jobs grows on the GPU.
 - With `-gpap=1`, the GPU's hook into clause sharing replaces cross-job sharing's (`-cjc`).
