@@ -45,7 +45,11 @@ algorithms build on. With `-gpap=0`, the default, the job never makes an MGI API
 
 The log shows the start-up cost: `[GPAP] engine of <n> clauses over <v> variables built in <s> s
 (MGI's API <s> s)`. MGI makes its context over every visible GPU and compiles the kernels for each,
-so let mallob see only the GPU it should use (`CUDA_VISIBLE_DEVICES`).
+so let mallob see only the GPU it should use (`CUDA_VISIBLE_DEVICES`). Known limits:
+- Each MPI process that runs part of a job builds its own engine, and `-gpap-mem` holds per process.
+- MGI never releases memory (its `freeObj` retains), so a job's buffers and OpenCL context stay on
+  the GPU until the process ends: a process that runs many GPAP jobs grows on the GPU.
+- With `-gpap=1`, the GPU's hook into clause sharing replaces cross-job sharing's (`-cjc`).
 
 ## Build
 
