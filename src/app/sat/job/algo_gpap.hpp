@@ -56,7 +56,8 @@ public:
     AlgoGPAP(std::function<mgi::DeferredAPI &()> mgiApi, bool enabled, size_t memBytes) :
         _mgi_api(std::move(mgiApi)), _enabled(enabled && built()), _mem_bytes(memBytes)
     {
-        if (enabled && !built())
+        static std::atomic_bool warned{false};   // once per process, not once per job
+        if (enabled && !built() && !warned.exchange(true))
             LOG(V1_WARN, "[GPAP] -gpap=1 needs a build with MALLOB_USE_GPAP=1: GPAP stays off\n");
     }
     // An API made elsewhere (tests).
@@ -98,7 +99,7 @@ public:
     // Clauses that sharing brought, zero-terminated: the next round takes them.
     void takeShared(const int *begin, size_t size)
     {
-        if (!_enabled || _stop) return;
+        if (!_enabled || _stop || _gave_up) return;
         auto lock = _mtx_shared.getLock();
         _shared.insert(_shared.end(), begin, begin + size);
     }
@@ -132,6 +133,7 @@ private:
     const bool _enabled;
     const size_t _mem_bytes;
     std::atomic_bool _stop{false};
+    std::atomic_bool _gave_up{false}; // GPAP could not start: sharing's clauses are dropped at once
     Stats _stats;
 
     Mutex _mtx_formula;
@@ -232,6 +234,11 @@ private:
         _gpu.reset();
 #endif
         _stats.failed = true;
+        _gave_up = true;
+        {
+            auto lock = _mtx_shared.getLock();
+            std::vector<int>().swap(_shared);
+        }
         return false;
     }
 };

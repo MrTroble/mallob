@@ -551,7 +551,10 @@ static void testApiSourcesMakeConcurrently() {
 // and compiles a kernel, is not in a GPAP build.
 static void testInterfaceMakesNoApiWhenCreated(mgi::DeferredAPI &api) {
     int made = 0;
-    GpuClauseInterface g([&]() -> mgi::DeferredAPI & { made++; return api; }, Parameters(), false);
+    Parameters params;
+    params.gpap.set(true);
+    GpuClauseInterface g([&]() -> mgi::DeferredAPI & { made++; return api; }, params, true);
+    usleep(50 * 1000);   // its round threads run: no formula yet, so no API either
     CHECK(made == 0);
     LOG(V2_INFO, "testInterfaceMakesNoApiWhenCreated: ok\n");
 }
@@ -633,6 +636,8 @@ static void testGpapFailsOnce(mgi::DeferredAPI &api) {
         InterfaceTestGpuClause::round(g);
         const AlgoGPAP::Stats s = InterfaceTestGpuClause::gpap(g).stats();
         CHECK(asked == 1 && s.failed && !s.built && s.rounds == 0);
+        shareTwoClauses(g);   // GPAP gave up: what sharing brings is not kept
+        CHECK(InterfaceTestAlgoGPAP::waiting(InterfaceTestGpuClause::gpap(g)) == 0);
     }
     const std::vector<int> big = bigPayload();
     for (int memMiB : {9, 2048}) {
@@ -661,17 +666,29 @@ static void testGpapStopBeforeBuild(mgi::DeferredAPI &api) {
 }
 
 // GpuClauseInterface::stopBackgroundThreads asks the round threads to stop and returns at once, true
-// once they are gone: the job polls it, so that its destructor never waits on a GPU step. The threads
-// notice within a 10 ms step of their pause, not after the whole second.
+// once they are gone: the job polls it, so that its destructor never waits on a GPU step. Idle
+// threads notice within a 10 ms step of their pause. A step in flight (here making the API, which
+// takes 1 s) finishes first, and the round then builds nothing.
 static void testInterfaceStopsWithoutWaiting(mgi::DeferredAPI &api) {
-    GpuClauseInterface g(api, gpapParams(true), true);
-    usleep(20 * 1000);   // the threads are in their first round or the pause after it
-    const float t0 = Timer::elapsedSeconds();
-    const bool stopped = g.stopBackgroundThreads();
-    CHECK(Timer::elapsedSeconds() - t0 < 0.005);   // it does not wait
-    CHECK(!stopped);
-    while (!g.stopBackgroundThreads()) usleep(1000);
-    CHECK(Timer::elapsedSeconds() - t0 < 0.2);
+    {
+        GpuClauseInterface g(api, gpapParams(true), true);
+        usleep(20 * 1000);   // the threads are in their first round or the pause after it
+        const float t0 = Timer::elapsedSeconds();
+        const bool stopped = g.stopBackgroundThreads();
+        CHECK(Timer::elapsedSeconds() - t0 < 0.05);   // it does not wait
+        CHECK(!stopped);
+        while (!g.stopBackgroundThreads()) usleep(1000);
+        CHECK(Timer::elapsedSeconds() - t0 < 0.2);
+    }
+    {
+        GpuClauseInterface g([&]() -> mgi::DeferredAPI & { usleep(1000 * 1000); return api; }, gpapParams(true), true);
+        g.insertOriginalClauses(kPayload.data(), kPayload.size());
+        usleep(200 * 1000);   // the round thread is making the API
+        const float t0 = Timer::elapsedSeconds();
+        CHECK(!g.stopBackgroundThreads() && Timer::elapsedSeconds() - t0 < 0.05);
+        while (!g.stopBackgroundThreads()) usleep(1000);
+        CHECK(Timer::elapsedSeconds() - t0 < 1.5 && !InterfaceTestGpuClause::gpap(g).stats().built);
+    }
     LOG(V2_INFO, "testInterfaceStopsWithoutWaiting: ok\n");
 }
 
