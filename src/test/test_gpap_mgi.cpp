@@ -694,6 +694,26 @@ static void testGpapTakesSharedClausesOnce(mgi::DeferredAPI &api) {
     LOG(V2_INFO, "testGpapTakesSharedClausesOnce: ok\n");
 }
 
+// Jobs of one process (the preprocessing actors of -mono-app=SATWITHPRE) build their engines at the
+// same time, each on its own MGI API: every build succeeds.
+static void testGpapBuildsConcurrently() {
+    const int n = 4;
+    const std::vector<int> big = bigPayload();
+    std::vector<std::unique_ptr<GpuClauseInterface>> gs;
+    for (int i = 0; i < n; i++) {
+        gs.emplace_back(new GpuClauseInterface(GpuApiSource::Make(), gpapParams(true), false));
+        gs.back()->insertOriginalClauses(big.data(), big.size());
+    }
+    std::vector<std::thread> threads;
+    for (auto &g : gs) threads.emplace_back([&g]() { InterfaceTestGpuClause::round(*g); });
+    for (auto &t : threads) t.join();
+    for (auto &g : gs) CHECK(InterfaceTestGpuClause::gpap(*g).stats().built);
+    threads.clear();
+    for (auto &g : gs) threads.emplace_back([&g]() { g.reset(); });   // freed at once, as jobs end
+    for (auto &t : threads) t.join();
+    LOG(V2_INFO, "testGpapBuildsConcurrently: ok\n");
+}
+
 int main(int argc, char *argv[]) {
     MyMpi::init();
     Timer::init();
@@ -719,6 +739,7 @@ int main(int argc, char *argv[]) {
     testGpapBuildsEngineOnce(api);
     testGpapTakesSharedClausesOnce(api);
     testGpapFailsOnce(api);
+    testGpapBuildsConcurrently();
     testGpapStopBeforeBuild(api);
     testInterfaceStopsWithoutWaiting(api);
 
