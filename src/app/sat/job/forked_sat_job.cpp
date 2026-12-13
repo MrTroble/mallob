@@ -154,6 +154,7 @@ void ForkedSatJob::appl_resume() {
 }
 
 void ForkedSatJob::appl_terminate() {
+    _gpu_clauses.stopBackgroundThreads(); // the GPU's round threads wind down while the job ends
     if (!_initialized) return;
 
     _core_alloc.returnAllCores();
@@ -310,6 +311,8 @@ void ForkedSatJob::appl_dumpStats() {
 bool ForkedSatJob::appl_isDestructible() {
     // Wrong state?
     if (getState() != PAST) return false;
+    // A GPU round still running? The destructor would wait for it, past the main thread's watchdog.
+    if (!_gpu_clauses.stopBackgroundThreads()) return false;
     // Not initialized (yet)?
     if (!_initialized) {
         // In this state, we still need to clear any deferred messages,

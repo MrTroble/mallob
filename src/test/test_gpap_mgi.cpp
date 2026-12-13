@@ -639,12 +639,28 @@ static void testGpapStopBeforeBuild(mgi::DeferredAPI &api) {
     LOG(V2_INFO, "testGpapStopBeforeBuild: ok\n");
 }
 
+// GpuClauseInterface::stopBackgroundThreads asks the round threads to stop and returns at once, true
+// once they are gone: the job polls it, so that its destructor never waits on a GPU step. The threads
+// notice within a 10 ms step of their pause, not after the whole second.
+static void testInterfaceStopsWithoutWaiting(mgi::DeferredAPI &api) {
+    GpuClauseInterface g(api, gpapParams(true), true);
+    usleep(20 * 1000);   // the threads are in their first round or the pause after it
+    const float t0 = Timer::elapsedSeconds();
+    const bool stopped = g.stopBackgroundThreads();
+    CHECK(Timer::elapsedSeconds() - t0 < 0.005);   // it does not wait
+    CHECK(!stopped);
+    while (!g.stopBackgroundThreads()) usleep(1000);
+    CHECK(Timer::elapsedSeconds() - t0 < 0.2);
+    LOG(V2_INFO, "testInterfaceStopsWithoutWaiting: ok\n");
+}
+
 int main(int argc, char *argv[]) {
     MyMpi::init();
     Timer::init();
     Process::init(0);
     Random::init(rand(), rand());
     Logger::init(0, V5_DEBG);
+    ProcessWideThreadPool::init(4);   // the GPU interface's round threads
 
     // First, before anything else opens OpenCL: the race is on the process's first use.
     testApiSourcesMakeConcurrently();
@@ -663,6 +679,7 @@ int main(int argc, char *argv[]) {
     testGpapBuildsEngineOnce(api);
     testGpapFailsOnce(api);
     testGpapStopBeforeBuild(api);
+    testInterfaceStopsWithoutWaiting(api);
 
     std::string dir = "instances";
     bool compare = false;

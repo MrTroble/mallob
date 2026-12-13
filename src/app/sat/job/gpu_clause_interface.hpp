@@ -1,6 +1,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <future>
 #include <limits>
 #include <vector>
@@ -70,6 +72,19 @@ public:
     {
         if (_useBackgroundThreads)
             joinBackgroundThreads();
+    }
+
+    // Asks the round threads to stop and returns at once: true once they are gone. The job polls it
+    // before it is destroyed (ForkedSatJob::appl_isDestructible), so that its destructor never waits
+    // on a GPU step in flight: building GPAP's engine takes seconds.
+    bool stopBackgroundThreads()
+    {
+        _terminate = true;
+        _gpap.requestStop();
+        auto gone = [](std::future<void> &f) {
+            return !f.valid() || f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        };
+        return gone(_fut_pre) && gone(_fut_post);
     }
 
     inline constexpr static bool canUseGPU()
@@ -151,7 +166,7 @@ private:
     // Our two background workers:
     std::future<void> _fut_pre;  // prepares and submits GPU tasks
     std::future<void> _fut_post; // retrieves and processes GPU results
-    bool _terminate{false};
+    std::atomic_bool _terminate{false};
 
     EnvironmentalClauseStore _pre_buffer;
 
@@ -170,7 +185,7 @@ private:
     }
     void joinBackgroundThreads()
     {
-        _terminate = true;
+        stopBackgroundThreads();
         if (_fut_pre.valid())
             _fut_pre.get();
         if (_fut_post.valid())
@@ -184,8 +199,14 @@ private:
             prepareGpuCall();
 
             // TODO find a better periodicity / trigger
-            usleep(1000 * 1000); // 1s
+            pause();
         }
+    }
+    // A second between rounds, cut short once the interface stops.
+    void pause()
+    {
+        for (int i = 0; i < 100 && !_terminate; i++)
+            usleep(10 * 1000);
     }
     // One round: a page of cohesive clauses from the pre-buffer to the GPU.
     void prepareGpuCall()
@@ -215,7 +236,7 @@ private:
             }
 
             // TODO find a better periodicity / trigger
-            usleep(1000 * 1000); // 1s
+            pause();
         }
     }
 
