@@ -17,7 +17,11 @@
 #include <gpap/gpu_api.hpp>
 
 #include "app/sat/gpap/mgi_gpu.hpp"
+#include "app/sat/job/gpu_clause_interface.hpp"
+#include "app/sat/sharing/buffer/buffer_builder.hpp"
+#include "app/sat/sharing/buffer/buffer_reader.hpp"
 #include "mgi/DeferredAPI.hpp"
+#include "util/params.hpp"
 #include "util/logger.hpp"
 #include "util/random.hpp"
 #include "util/sys/process.hpp"
@@ -430,6 +434,42 @@ static void compareSpeed(mgi::DeferredAPI &api, const std::string &dir) {
                 "create: engine creation, MGI's includes compiling bcp.cl\n", reps);
 }
 
+// GpuClauseInterface's friend (gpu_clause_interface.hpp): what its pre-buffer would hand the GPU.
+class InterfaceTestGpuClause {
+public:
+    static std::vector<int> selection(GpuClauseInterface &g, int maxLits) { return g._pre_buffer.getSelection(maxLits); }
+};
+
+// Zero-terminated clauses as a sorted list of clauses, each sorted.
+static std::vector<std::vector<int>> sortedClauses(const std::vector<int> &lits) {
+    std::vector<std::vector<int>> clauses(1);
+    for (int lit : lits) {
+        if (lit == 0) clauses.emplace_back();
+        else clauses.back().push_back(lit);
+    }
+    CHECK(clauses.back().empty());
+    clauses.pop_back();
+    for (auto &c : clauses) std::sort(c.begin(), c.end());
+    std::sort(clauses.begin(), clauses.end());
+    return clauses;
+}
+
+// Clauses from sharing reach the GPU's pre-buffer as clauses. A sharing buffer holds its clauses
+// back to back, while the pre-buffer ends each one with a 0.
+static void testSharedClausesReachPreBuffer(mgi::DeferredAPI &api) {
+    GpuClauseInterface g(api, Parameters(), false);
+    std::vector<int> c1 = {1, 2}, c2 = {-2, 3}, c3 = {-3, 4, 5};
+    BufferBuilder builder(-1, 256, false);
+    CHECK(builder.append(Mallob::Clause(c1.data(), 2, 2)) && builder.append(Mallob::Clause(c2.data(), 2, 2)) &&
+          builder.append(Mallob::Clause(c3.data(), 3, 3)));
+    std::vector<int> buffer = builder.extractBuffer();
+    BufferReader reader(buffer.data(), buffer.size(), 256, false);
+    g.insertClausesFromSharing(reader);
+    CHECK(sortedClauses(InterfaceTestGpuClause::selection(g, 1000)) ==
+          std::vector<std::vector<int>>({{-3, 4, 5}, {-2, 3}, {1, 2}}));
+    LOG(V2_INFO, "testSharedClausesReachPreBuffer: ok\n");
+}
+
 int main(int argc, char *argv[]) {
     MyMpi::init();
     Timer::init();
@@ -444,6 +484,7 @@ int main(int argc, char *argv[]) {
     testMgiGpuBasics(api);
     testMgiKnownAnswer(api);
     testSharedPlug(api);
+    testSharedClausesReachPreBuffer(api);
 
     std::string dir = "instances";
     bool compare = false;

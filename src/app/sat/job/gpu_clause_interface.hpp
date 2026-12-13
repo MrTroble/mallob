@@ -68,9 +68,11 @@ public:
         insertClausesFromSharing(begin, size);
     }
 
-    // Called from MPI (sharing) side; variant for sharing buffer
+    // Called from MPI (sharing) side; variant for sharing buffer. A sharing buffer holds its
+    // clauses back to back, while the pre-buffer ends each one with a 0.
     void insertClausesFromSharing(BufferReader &reader)
     {
+        std::vector<int> clauses;
         size_t nbAdded = 0;
 
         while (true)
@@ -78,11 +80,11 @@ public:
             Mallob::Clause clause = reader.getNextIncomingClause();
             if (!clause.begin)
                 break;
-            insertClausesFromSharing(
-                clause.begin + ClauseMetadata::numInts(),
-                clause.size - ClauseMetadata::numInts());
+            clauses.insert(clauses.end(), clause.begin + ClauseMetadata::numInts(), clause.begin + clause.size);
+            clauses.push_back(0);
             nbAdded++;
         }
+        insertClausesFromSharing(clauses.data(), clauses.size());
 
         LOG(V2_INFO, "[GPU] pre-buf received %lu clauses from sharing for GPU\n", nbAdded);
     }
