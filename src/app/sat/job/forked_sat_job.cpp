@@ -74,7 +74,7 @@ void ForkedSatJob::doStartSolver() {
 
     if (!_initialized) {
         _clause_comm.reset(new AnytimeSatClauseCommunicator(_params, this));
-        _clause_comm->setGpuClauseInterface(&_gpu_clauses);
+        if (_gpu_clauses.inUse()) _clause_comm->setGpuClauseInterface(&_gpu_clauses);
     }
 
     _solver.reset(new SatProcessAdapter(

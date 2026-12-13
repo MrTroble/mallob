@@ -96,6 +96,17 @@ public:
 #endif
     }
 
+    // Whether the job hooks this interface into its clause sharing: always for ReBaR, with -gpap=1 for
+    // GPAP. Unhooked, sharing runs as in a build without a GPU (the hook replaces cross-job sharing's).
+    bool inUse() const
+    {
+#ifdef MALLOB_USE_GPAP
+        return canUseGPU() && _gpap.enabled();
+#else
+        return canUseGPU();
+#endif
+    }
+
     // Called from MPI (sharing) side: the formula's serialized payload (compressed with -cf).
     // GPAP's engine holds the formula; ReBaR takes it with the shared clauses.
     void insertOriginalClauses(const int *begin, size_t size, bool compressed = false)

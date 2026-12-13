@@ -733,6 +733,14 @@ static void testGpapKeepsNoFormulaCopy(mgi::DeferredAPI &api) {
     LOG(V2_INFO, "testGpapKeepsNoFormulaCopy: ok\n");
 }
 
+// A GPAP build's job hooks its GPU interface into sharing only with -gpap=1: with -gpap=0 sharing runs
+// as in a build without a GPU (ForkedSatJob). The interface's hook replaces the cross-job sharing's.
+static void testInterfaceInUseOnlyWithGpap(mgi::DeferredAPI &api) {
+    GpuClauseInterface off(api, gpapParams(false), false), on(api, gpapParams(true), false);
+    CHECK(!off.inUse() && on.inUse());
+    LOG(V2_INFO, "testInterfaceInUseOnlyWithGpap: ok\n");
+}
+
 int main(int argc, char *argv[]) {
     MyMpi::init();
     Timer::init();
@@ -755,6 +763,7 @@ int main(int argc, char *argv[]) {
     testApiSourceMakesOnFirstUse(api);
     testInterfaceMakesNoApiWhenCreated(api);
     testGpapOffStaysIdle(api);
+    testInterfaceInUseOnlyWithGpap(api);
     testGpapBuildsEngineOnce(api);
     testGpapTakesSharedClausesOnce(api);
     testGpapFailsOnce(api);
