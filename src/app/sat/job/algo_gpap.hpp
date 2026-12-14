@@ -26,17 +26,17 @@
 // one GPAP engine per job, built over the job's formula on the GPU through MGI (MgiGpu). -gpap=1
 // turns it on in a MALLOB_USE_GPAP build; otherwise it does nothing.
 //
-// This is the integration's base: the engine is built once and kept, and each round takes the
-// clauses that sharing brought since the last one, but no algorithm uses them yet. A round only counts
-// them, and pullResolveFromGPU returns nothing. An algorithm goes into round(), and what it returns
-// goes out through pullResolveFromGPU.
+// This is the integration's base: the engine is built once and kept, and each round hands over a page
+// of related shared clauses from MGI's pre-buffer, but no algorithm uses them yet. A round only counts
+// them, and pullResolveFromGPU returns nothing. An algorithm goes into pushClausesToGpu, and what it
+// returns goes out through pullResolveFromGPU.
 //
 // The interface's round thread makes every GPAP and MGI call, since neither is thread-safe;
-// setFormula, takeShared and requestStop only hand over.
+// setFormula and requestStop only hand over.
 class InterfaceTestAlgoGPAP;
 class AlgoGPAP
 {
-    friend InterfaceTestAlgoGPAP; // test_gpap_mgi.cpp: what waits for the next round
+    friend InterfaceTestAlgoGPAP; // test_gpap_mgi.cpp: the formula it holds
 
 public:
     // What the rounds did. Read it when no round runs (the tests; the log at the job's end).
@@ -96,30 +96,20 @@ public:
         _formula = std::move(clauses);
         _has_formula = true;
     }
-    // Clauses that sharing brought, zero-terminated: the next round takes them.
-    void takeShared(const int *begin, size_t size)
-    {
-        if (!_enabled || _stop || _gave_up) return;
-        auto lock = _mtx_shared.getLock();
-        _shared.insert(_shared.end(), begin, begin + size);
-    }
+    // Whether shared clauses are still wanted: GPAP is on, and has neither stopped nor given up.
+    bool takesClauses() const { return _enabled && !_stop && !_gave_up; }
     // The job is over: a round that has not begun making the API or building the engine leaves it,
     // and later rounds do nothing (GpuClauseInterface::stopBackgroundThreads).
     void requestStop() { _stop = true; }
 
-    // One round: the clauses that sharing brought since the last round. The first round after the
-    // formula came opens the GPU and builds the engine; the clauses that came before it are dropped.
-    inline void round()
+    // One round, with a page of shared clauses, zero-terminated. The first round after the formula
+    // came opens the GPU and builds the engine.
+    inline void pushClausesToGpu(mgi::span<const int> clauses)
     {
-        std::vector<int> shared;
-        {
-            auto lock = _mtx_shared.getLock();
-            shared.swap(_shared);
-        }
         if (!_enabled || _stop || _stats.failed) return;
         if (!_stats.built && !buildEngine()) return;
         _stats.rounds++;
-        for (int lit : shared) {
+        for (int lit : clauses) {
             if (lit == 0) _stats.sharedClauses++;
             else _stats.sharedLits++;
         }
@@ -133,15 +123,13 @@ private:
     const bool _enabled;
     const size_t _mem_bytes;
     std::atomic_bool _stop{false};
-    std::atomic_bool _gave_up{false}; // GPAP could not start: sharing's clauses are dropped at once
+    std::atomic_bool _gave_up{false}; // GPAP could not start: sharing's clauses are not kept
     Stats _stats;
 
     Mutex _mtx_formula;
     std::vector<int> _formula; // until the engine is built
     bool _has_formula = false;
 
-    Mutex _mtx_shared;
-    std::vector<int> _shared; // what sharing brought since the last round, zero-terminated
 
 #ifdef MALLOB_USE_GPAP
     std::unique_ptr<MgiGpu> _gpu;
@@ -235,10 +223,6 @@ private:
 #endif
         _stats.failed = true;
         _gave_up = true;
-        {
-            auto lock = _mtx_shared.getLock();
-            std::vector<int>().swap(_shared);
-        }
         return false;
     }
 };

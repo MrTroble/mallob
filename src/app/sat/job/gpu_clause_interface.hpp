@@ -141,7 +141,7 @@ public:
     void insertClausesFromSharing(BufferReader &reader)
     {
 #ifdef MALLOB_USE_GPAP
-        if (!_gpap.enabled())
+        if (!_gpap.takesClauses())
             return;
 #endif
         std::vector<int> clauses;
@@ -160,15 +160,10 @@ public:
 
         LOG(V2_INFO, "[GPU] received %lu clauses from sharing for the GPU\n", nbAdded);
     }
-    // Called from MPI (sharing) side; variant for plain list of zero-terminated clauses. GPAP's next
-    // round takes them; ReBaR selects from the pre-buffer, which keeps them all.
+    // Called from MPI (sharing) side; variant for plain list of zero-terminated clauses
     void insertClausesFromSharing(const int *begin, size_t size)
     {
-#ifdef MALLOB_USE_GPAP
-        _gpap.takeShared(begin, size);
-#else
         _pre_buffer.insert(begin, begin + size);
-#endif
     }
 
     // Called from MPI (sharing) side
@@ -186,11 +181,7 @@ private:
     std::future<void> _fut_post; // retrieves and processes GPU results
     std::atomic_bool _terminate{false};
 
-#ifndef MALLOB_USE_GPAP
-    // Every clause that came, searched for a page of cohesive ones each round (ReBaR's input). It
-    // keeps them all, and inserts wait while a round searches, so GPAP takes its clauses directly.
     EnvironmentalClauseStore _pre_buffer;
-#endif
 
     void launchBackgroundThreads()
     {
@@ -230,14 +221,13 @@ private:
         for (int i = 0; i < 100 && !_terminate; i++)
             usleep(10 * 1000);
     }
-    // One round: GPAP takes what sharing brought since the last one; ReBaR a page of cohesive
-    // clauses from the pre-buffer.
+    // One round: a page of cohesive clauses from the pre-buffer to the GPU.
     void prepareGpuCall()
     {
-#ifdef MALLOB_USE_GPAP
-        _gpap.round();
-#else
         const auto &clauses = _pre_buffer.getSelection(_pageSize);
+#ifdef MALLOB_USE_GPAP
+        _gpap.pushClausesToGpu(mgi::span<const int>(clauses));
+#else
         _rebar.pushClausesToGpu(mgi::span<const int>(clauses));
 #endif
     }

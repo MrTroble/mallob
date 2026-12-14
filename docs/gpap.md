@@ -38,9 +38,9 @@ a kernel, report memory. [`MgiGpu`](../src/app/sat/gpap/mgi_gpu.hpp) implements 
 `-gpap=1` (in a `MALLOB_USE_GPAP=1` build) gives each SAT job one GPAP engine over its formula. The
 job's [`GpuClauseInterface`](../src/app/sat/job/gpu_clause_interface.hpp) runs a round every second:
 the first round after the formula arrives makes the job's MGI API, opens `MgiGpu` with `-gpap-mem` MiB
-and builds the engine, and every round [`AlgoGPAP`](../src/app/sat/job/algo_gpap.hpp) takes the
-clauses that sharing brought since the last one. No algorithm uses them yet: this is the base that
-algorithms build on. With `-gpap=0`, the default, the job never makes an MGI API. If GPAP cannot start
+and builds the engine, and every round [`AlgoGPAP`](../src/app/sat/job/algo_gpap.hpp) gets a page
+of related clauses from MGI's pre-buffer, which holds what sharing brought. No algorithm uses them
+yet: this is the base that algorithms build on. With `-gpap=0`, the default, the job never makes an MGI API. If GPAP cannot start
 (no device, or an engine larger than `-gpap-mem`), the job logs why and goes on without it.
 
 The log shows the start-up cost: `[GPAP] engine of <n> clauses over <v> variables built in <s> s
@@ -50,6 +50,9 @@ so let mallob see only the GPU it should use (`CUDA_VISIBLE_DEVICES`). Known lim
 - MGI never releases memory (its `freeObj` retains), so a job's buffers and OpenCL context stay on
   the GPU until the process ends: a process that runs many GPAP jobs grows on the GPU.
 - With `-gpap=1`, the GPU's hook into clause sharing replaces cross-job sharing's (`-cjc`).
+- MGI's pre-buffer keeps every shared clause, and each round searches all of them under a lock that
+  sharing waits on: in runs of 20-50 s at 4 threads on a laptop, mallob's main thread stalled again
+  and again, for up to 0.8 s. The pre-buffer grows for the whole run, and a page may repeat clauses.
 
 ## Build
 
