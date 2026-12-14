@@ -5,19 +5,27 @@
 // --compare also times the same probe sweeps on both plugs (compareSpeed).
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <gpap/gpap.h>
 #include <gpap/gpu_api.hpp>
 
+#include "app/sat/data/formula_compressor.hpp"
 #include "app/sat/gpap/mgi_gpu.hpp"
+#include "app/sat/job/gpu_clause_interface.hpp"
+#include "app/sat/sharing/buffer/buffer_builder.hpp"
+#include "app/sat/sharing/buffer/buffer_reader.hpp"
 #include "mgi/DeferredAPI.hpp"
+#include "util/params.hpp"
 #include "util/logger.hpp"
 #include "util/random.hpp"
 #include "util/sys/process.hpp"
@@ -124,24 +132,29 @@ static void testMgiGpuBasics(mgi::DeferredAPI &api) {
     std::unique_ptr<MgiGpu> missing;
     CHECK(MgiGpu::open(api, kMem, &missing, "gpap_kernel/no_such_file.cl") == GPAP_ERR_KERNEL && !missing);
     std::unique_ptr<MgiGpu> big;
-    CHECK(MgiGpu::open(api, size_t(4) << 30, &big) == GPAP_OK && big->max_buffer_bytes() == (int64_t(1) << 30));
+    CHECK(MgiGpu::open(api, size_t(4) << 30, &big) == GPAP_OK && big->maxBufferBytes() == (int64_t(1) << 30));
     std::unique_ptr<MgiGpu> g;
     CHECK(MgiGpu::open(api, kMem, &g) == GPAP_OK && g);
     CHECK(std::string(g->backend()) == "mgi" && std::string(g->device_name()) == "MGI");
-    int64_t fr = 0, tot = 0;
-    CHECK(g->mem_info(&fr, &tot) == GPAP_OK && fr == (int64_t)kMem && tot == (int64_t)kMem);
-    CHECK(!g->free_is_measured() && g->resident_warps() == 0);
+    // The budget less what the plug holds (its bounce and null buffers), as a host's GRANT.
+    gpap::GpuMemory m;
+    const int64_t own = (int64_t)MgiGpu::kBounceBytes + 16;
+    CHECK(g->memory(&m) == GPAP_OK && m.source == gpap::GpuMemory::GRANT && m.total == (int64_t)kMem);
+    CHECK(m.free == (int64_t)kMem - own && m.max_buffer == (int64_t)kMem && m.max_pieces == 1);
+    CHECK(g->resident_warps() == 0 && g->stated_clock_hz() == 0.0);
+    CHECK(!g->has_kernel("clock") && !g->has_kernel("queue_stop.s16.w1") && g->has_kernel("queue.s16.w1"));
     CHECK(g->has_kernel("fill_i8") && g->has_kernel("fixpoint.s16.w1") && !g->has_kernel("no_such_kernel"));
     GpuMem unused = 0;
     CHECK(g->adopt(0x1000, &unused) == GPAP_ERR_ARG);
-    // A buffer past max_buffer_bytes() is refused with a message: MGI would abort the process.
-    CHECK(g->alloc(size_t(g->max_buffer_bytes()) + 1, &unused) == GPAP_ERR_MEMORY && unused == 0);
+    // A buffer past maxBufferBytes() is refused with a message: MGI would abort the process.
+    CHECK(g->alloc(size_t(g->maxBufferBytes()) + 1, &unused) == GPAP_ERR_MEMORY && unused == 0);
     CHECK(std::string(gpap_last_error()).find("past the MGI plug's") != std::string::npos);
 
     std::vector<int8_t> a(1024);
     for (size_t i = 0; i < a.size(); i++) a[i] = int8_t(i * 7);
     GpuMem A = 0, B = 0;
     CHECK(g->alloc(1024, &A) == GPAP_OK && g->alloc(1024, &B) == GPAP_OK);
+    CHECK(g->memory(&m) == GPAP_OK && m.free == (int64_t)kMem - own - 2048);   // the grant shrinks
     CHECK(g->upload(A, a.data(), a.size()) == GPAP_OK);
     CHECK(down(*g, A, 0, 1024) == a);
     CHECK(down(*g, A, 100, 100) == std::vector<int8_t>(a.begin() + 100, a.begin() + 200));
@@ -186,9 +199,50 @@ static void testMgiGpuBasics(mgi::DeferredAPI &api) {
     CHECK(g->download(&sum, O, 0, 4) == GPAP_OK && sum == 180);   // 295 - (5 * 21 + 0+1+2+3+4)
     CHECK(g->run("sum_i8_to", 1, 1, {buf(S), i32(100), buf(O)}) == GPAP_OK);
     CHECK(g->download(&sum, O, 0, 4) == GPAP_OK && sum == 295);   // 14 * 21 + 0 + 1
-    for (GpuMem m : {A, B, X, S, O}) g->free(m);
-    for (GpuMem m : fills) g->free(m);
+    CHECK(g->memory(&m) == GPAP_OK);
+    const int64_t grantBefore = m.free;
+    for (GpuMem b : {A, B, X, S, O}) g->free(b);
+    for (GpuMem b : fills) g->free(b);
+    // and grows back by what was freed (O's 4 bytes were allocated as MgiGpu's 16-byte minimum)
+    CHECK(g->memory(&m) == GPAP_OK && m.free - grantBefore == int64_t(2048 + n + 100 + 16 + 10 * 64));
+    // MGI cannot release a buffer, so the plug keeps a freed one and hands it out again for a
+    // buffer of its size: the device memory it holds does not grow.
+    const int64_t onDevice = g->deviceBytes();
+    GpuMem again = 0, third = 0;
+    CHECK(g->alloc(1024, &again) == GPAP_OK && (again == A || again == B));
+    CHECK(g->alloc(1000, &third) == GPAP_OK && (third == A || third == B) && third != again);
+    CHECK(g->deviceBytes() == onDevice);
+    CHECK(g->upload(third, a.data(), 1000) == GPAP_OK && down(*g, third, 0, 1000) == std::vector<int8_t>(a.begin(), a.begin() + 1000));
+    g->free(again);
+    g->free(third);
+    // A kept buffer serves a request of up to twice its size, so buffers of a size that changes
+    // from round to round are reused; a smaller request gets a buffer of its own.
+    GpuMem half = 0, small = 0;
+    CHECK(g->alloc(600, &half) == GPAP_OK && (half == A || half == B) && g->deviceBytes() == onDevice);
+    CHECK(g->alloc(400, &small) == GPAP_OK && small != A && small != B && g->deviceBytes() > onDevice);
+    g->free(half);
+    g->free(small);
     LOG(V2_INFO, "testMgiGpuBasics: ok\n");
+}
+
+// The budget holds for everything the plug holds, not only for one buffer: GPAP checks no budget on
+// a host's plug, so the buffers it takes before it sizes a batch (the formula's) meet only this one.
+// A freed buffer makes room again.
+static void testMgiGpuBudgetIsHard(mgi::DeferredAPI &api) {
+    using gpap::GpuMem;
+    const size_t kMem = size_t(9) << 20;
+    const int64_t own = (int64_t)MgiGpu::kBounceBytes + 16;
+    std::unique_ptr<MgiGpu> g;
+    CHECK(MgiGpu::open(api, kMem, &g) == GPAP_OK && g);
+    const size_t room = (size_t)((int64_t)kMem - own);
+    GpuMem a = 0, b = 0;
+    CHECK(g->alloc(room, &a) == GPAP_OK && a != 0);
+    CHECK(g->alloc(16, &b) == GPAP_ERR_MEMORY && b == 0);
+    CHECK(std::string(gpap_last_error()).find("budget") != std::string::npos);
+    g->free(a);
+    CHECK(g->alloc(room, &b) == GPAP_OK && b != 0);
+    g->free(b);
+    LOG(V2_INFO, "testMgiGpuBudgetIsHard: ok\n");
 }
 
 static void testMgiKnownAnswer(mgi::DeferredAPI &api) {
@@ -204,9 +258,31 @@ static void testMgiKnownAnswer(mgi::DeferredAPI &api) {
     LOG(V2_INFO, "testMgiKnownAnswer: ok\n");
 }
 
+// Engines one after another on one MgiGpu (MgiGpu::share), as mallob's GPU clause interface runs
+// them: each finds the known answer, and a later one allocates nothing new on the device.
+static void testSharedPlug(mgi::DeferredAPI &api) {
+    std::unique_ptr<MgiGpu> g;
+    CHECK(MgiGpu::open(api, size_t(1) << 30, &g) == GPAP_OK);
+    gpap_formula *f = tinyFormula();
+    int64_t onDevice = 0;
+    for (int round = 0; round < 3; round++) {
+        gpap_engine *e = nullptr;
+        CHECK(gpap::engine_create_on(f, nullptr, g->share(), &e) == GPAP_OK);
+        CHECK(std::string(gpap_engine_backend(e)) == "mgi");
+        CHECK(mine(e, 2) == kTinyExpected);
+        gpap_engine_free(e);
+        if (round == 1) onDevice = g->deviceBytes();
+        if (round == 2) CHECK(g->deviceBytes() == onDevice);
+    }
+    gpap_formula_free(f);
+    LOG(V2_INFO, "testSharedPlug: ok\n");
+}
+
 // The clauses of a DIMACS file. Lines starting with 'c', and an incremental instance's 'a'
 // (assumptions) lines, carry none; GPAP's own reader rejects the latter.
-static gpap_formula *formulaFromCnf(const std::string &path) {
+// `litsOut` and `lensOut`, if given, receive the clauses.
+static gpap_formula *formulaFromCnf(const std::string &path, std::vector<int32_t> *litsOut = nullptr,
+                                    std::vector<int32_t> *lensOut = nullptr) {
     FILE *in = std::fopen(path.c_str(), "r");
     CHECK(in != nullptr);
     int32_t numVars = 0, len = 0;
@@ -233,25 +309,68 @@ static gpap_formula *formulaFromCnf(const std::string &path) {
     CHECK(numVars > 0 && len == 0 && !lens.empty());
     gpap_formula *f = nullptr;
     CHECK(gpap_formula_from_clauses(numVars, lits.data(), lens.data(), (int32_t)lens.size(), &f) == GPAP_OK);
+    if (litsOut) *litsOut = lits;
+    if (lensOut) *lensOut = lens;
     return f;
 }
 
+// Vivify the formula's first 2,000 clauses of 3+ literals on both plugs under each rule: the walk
+// (window 8, the default), the walk with no shared window, and the prefix rule. The keep flags
+// and the counts must match. Returns the literals each rule removed (MGI's).
+static std::array<int64_t, 3> vivifyBoth(gpap_engine *own, gpap_engine *viaMgi, const std::vector<int32_t> &lits,
+                                         const std::vector<int32_t> &lens) {
+    std::vector<int32_t> pick;
+    std::vector<int64_t> offsets{0};
+    for (size_t c = 0, at = 0; c < lens.size() && offsets.size() <= 2000; at += lens[c], c++) {
+        if (lens[c] < 3) continue;
+        pick.insert(pick.end(), lits.begin() + at, lits.begin() + at + lens[c]);
+        offsets.push_back((int64_t)pick.size());
+    }
+    const int64_t n = (int64_t)offsets.size() - 1;
+    CHECK(n > 0);
+    gpap_vivify_options rules[3] = {};
+    rules[1].window = 1;
+    rules[2].prefix = 1;
+    std::array<int64_t, 3> removed{};
+    for (int r = 0; r < 3; r++) {
+        std::vector<int8_t> keepOwn(pick.size()), keepMgi(pick.size());
+        gpap_vivify_stats a{}, b{};
+        CHECK(gpap_vivify(own, pick.data(), offsets.data(), n, &rules[r], keepOwn.data(), &a) == GPAP_OK);
+        CHECK(gpap_vivify(viaMgi, pick.data(), offsets.data(), n, &rules[r], keepMgi.data(), &b) == GPAP_OK);
+        CHECK(keepOwn == keepMgi);
+        CHECK(a.clauses == n && a.walked == n && a.stop == GPAP_PROBE_COMPLETE && a.tests > 0);
+        CHECK(a.clauses == b.clauses && a.walked == b.walked && a.tests == b.tests && a.removed == b.removed &&
+              a.shortened == b.shortened && a.stop == b.stop);
+        removed[r] = b.removed;
+    }
+    return removed;
+}
+
+// Both engines get 1 GiB: MGI's as its plug's grant, GPAP's own plug as a memory limit on device 0
+// (a limit does not apply to an engine on a host's plug).
 static void testMgiMatchesOwnPlug(mgi::DeferredAPI &api, const std::string &cnf, int maxWidth, gpap_mode mode) {
     setenv("GPAP_BACKEND", "opencl", 1);
-    gpap_formula *f = formulaFromCnf(cnf);
+    const size_t kMem = size_t(1) << 30;
+    CHECK(gpap_set_mem_limit(0, "1G") == GPAP_OK && gpap_mem_limit(0) == (int64_t)kMem);
+    std::vector<int32_t> lits, lens;
+    gpap_formula *f = formulaFromCnf(cnf, &lits, &lens);
     gpap_engine *own = nullptr, *viaMgi = nullptr;
     CHECK(gpap_engine_create(f, nullptr, &own) == GPAP_OK);
     std::unique_ptr<MgiGpu> g;
-    CHECK(MgiGpu::open(api, size_t(1) << 30, &g) == GPAP_OK);
+    CHECK(MgiGpu::open(api, kMem, &g) == GPAP_OK);
     CHECK(gpap::engine_create_on(f, nullptr, std::move(g), &viaMgi) == GPAP_OK);
     const Mined a = mine(own, maxWidth), b = mine(viaMgi, maxWidth);
     CHECK(a == b);
     CHECK(gpap_engine_mode(own) == mode && gpap_engine_mode(viaMgi) == mode);
     LOG(V2_INFO, "%s width<=%d: %zu units, %zu pairs, unsat=%d: identical\n", cnf.c_str(), maxWidth,
         b.units.size(), b.pairs.size(), (int)b.unsat);
+    const std::array<int64_t, 3> removed = vivifyBoth(own, viaMgi, lits, lens);
+    LOG(V2_INFO, "%s vivify: literals removed walk=%lld window1=%lld prefix=%lld: identical\n", cnf.c_str(),
+        (long long)removed[0], (long long)removed[1], (long long)removed[2]);
     gpap_engine_free(own);
     gpap_engine_free(viaMgi);
     gpap_formula_free(f);
+    CHECK(gpap_set_mem_limit(0, nullptr) == GPAP_OK);   // back to $GPAP_MEM_LIMIT, or none
 }
 
 // A probe sweep: the first `maxTuples` k-subsets of the free literals, `batch` per launch. Its
@@ -339,19 +458,336 @@ static void compareSpeed(mgi::DeferredAPI &api, const std::string &dir) {
                 "create: engine creation, MGI's includes compiling bcp.cl\n", reps);
 }
 
+// AlgoGPAP's friend (algo_gpap.hpp): the shared literals the next round would take.
+class InterfaceTestAlgoGPAP {
+public:
+    // A copy of the formula, as clauses or as GPAP's formula, outside the engine.
+    static bool holdsFormula(AlgoGPAP &a) {
+        auto lock = a._mtx_formula.getLock();
+        return !a._formula.empty() || a._f != nullptr;
+    }
+};
+
+// GpuClauseInterface's friend (gpu_clause_interface.hpp): what its pre-buffer would hand the GPU,
+// one round, and its GPAP.
+class InterfaceTestGpuClause {
+public:
+    static std::vector<int> selection(GpuClauseInterface &g, int maxLits) { return g._pre_buffer.getSelection(maxLits); }
+    static void round(GpuClauseInterface &g) { g.prepareGpuCall(); }
+    static AlgoGPAP &gpap(GpuClauseInterface &g) { return g._gpap; }
+};
+
+// Zero-terminated clauses as a sorted list of clauses, each sorted.
+static std::vector<std::vector<int>> sortedClauses(const std::vector<int> &lits) {
+    std::vector<std::vector<int>> clauses(1);
+    for (int lit : lits) {
+        if (lit == 0) clauses.emplace_back();
+        else clauses.back().push_back(lit);
+    }
+    CHECK(clauses.back().empty());
+    clauses.pop_back();
+    for (auto &c : clauses) std::sort(c.begin(), c.end());
+    std::sort(clauses.begin(), clauses.end());
+    return clauses;
+}
+
+// Only the formula's clauses reach the GPU: an incremental job's payload follows them with INT32_MAX
+// and its assumptions, and -cf (compress-formula) compresses the payload.
+static void testFormulaClausesFromPayload() {
+    const std::vector<int> payload = {1, 2, 0, -2, 3, 0, INT32_MAX, 3, 0};
+    CHECK(sortedClauses(GpuClauseInterface::formulaClauses(payload.data(), payload.size(), false)) ==
+          std::vector<std::vector<int>>({{-2, 3}, {1, 2}}));
+    const std::vector<int> lits = {1, 2, 0, -2, 3, 0, -3, 4, 5, 0}, assumptions = {3};
+    auto out = FormulaCompressor::compress(lits.data(), lits.size(), assumptions.data(), assumptions.size());
+    const std::vector<int> compressed = out.extract();
+    CHECK(sortedClauses(GpuClauseInterface::formulaClauses(compressed.data(), compressed.size(), true)) ==
+          std::vector<std::vector<int>>({{-3, 4, 5}, {-2, 3}, {1, 2}}));
+    LOG(V2_INFO, "testFormulaClausesFromPayload: ok\n");
+}
+
+// GpuApiSource makes MGI's API on the first get() and hands out the same one after, so a job that
+// never asks pays nothing. If making it throws, get() throws and the next get() tries again.
+static void testApiSourceMakesOnFirstUse(mgi::DeferredAPI &api) {
+    int made = 0;
+    GpuApiSource s([&]() -> mgi::DeferredAPI & { made++; return api; });
+    CHECK(made == 0);
+    CHECK(&s.get() == &api && &s.get() == &api && made == 1);
+    int asked = 0;
+    GpuApiSource f([&]() -> mgi::DeferredAPI & {
+        if (++asked == 1) throw std::runtime_error("no device");
+        return api;
+    });
+    bool threw = false;
+    try { f.get(); } catch (const std::runtime_error &) { threw = true; }
+    CHECK(threw && &f.get() == &api && asked == 2);
+    LOG(V2_INFO, "testApiSourceMakesOnFirstUse: ok\n");
+}
+
+// Sources that make their own APIs at the same time, as the preprocessing actors of
+// -mono-app=SATWITHPRE do, each get one, also when they are the process's first use of OpenCL.
+static void testApiSourcesMakeConcurrently() {
+    const int n = 8;
+    std::vector<std::unique_ptr<GpuApiSource>> sources;
+    for (int i = 0; i < n; i++) sources.emplace_back(new GpuApiSource(GpuApiSource::Make()));
+    std::atomic_int failed{0};
+    std::vector<std::thread> threads;
+    for (auto &s : sources)
+        threads.emplace_back([&s, &failed]() {
+            try {
+                s->get();
+            } catch (const std::exception &e) {
+                LOG(V1_WARN, "making MGI's API failed: %s\n", e.what());
+                failed++;
+            }
+        });
+    for (auto &t : threads) t.join();
+    CHECK(failed == 0);
+    LOG(V2_INFO, "testApiSourcesMakeConcurrently: ok\n");
+}
+
+// A GPAP build's GPU interface makes no API when the job is created: ReBaR, which needs one at once
+// and compiles a kernel, is not in a GPAP build.
+static void testInterfaceMakesNoApiWhenCreated(mgi::DeferredAPI &api) {
+    int made = 0;
+    Parameters params;
+    params.gpap.set(true);
+    GpuClauseInterface g([&]() -> mgi::DeferredAPI & { made++; return api; }, params, true);
+    usleep(50 * 1000);   // its round threads run: no formula yet, so no API either
+    CHECK(made == 0);
+    LOG(V2_INFO, "testInterfaceMakesNoApiWhenCreated: ok\n");
+}
+
+static Parameters gpapParams(bool on, int memMiB = 2048) {
+    Parameters p;
+    p.gpap.set(on);
+    p.gpapMem.set(memMiB);
+    return p;
+}
+static const std::vector<int> kPayload = {-1, 2, 0, -2, 3, 0, 4, -5, 0};
+
+// Two shared clauses, (1 2) and (-2 3 4), as sharing hands them to the interface.
+static void shareTwoClauses(GpuClauseInterface &g) {
+    std::vector<int> c1 = {1, 2}, c2 = {-2, 3, 4};
+    BufferBuilder builder(-1, 256, false);
+    CHECK(builder.append(Mallob::Clause(c1.data(), 2, 2)) && builder.append(Mallob::Clause(c2.data(), 3, 3)));
+    std::vector<int> buffer = builder.extractBuffer();
+    BufferReader reader(buffer.data(), buffer.size(), 256, false);
+    g.insertClausesFromSharing(reader);
+}
+
+// -gpap=0, the default: the interface stays idle. Rounds make no API, and shared clauses are not kept.
+static void testGpapOffStaysIdle(mgi::DeferredAPI &api) {
+    int made = 0;
+    GpuClauseInterface g([&]() -> mgi::DeferredAPI & { made++; return api; }, gpapParams(false), false);
+    g.insertOriginalClauses(kPayload.data(), kPayload.size());
+    shareTwoClauses(g);
+    CHECK(InterfaceTestGpuClause::selection(g, 1000).empty());
+    InterfaceTestGpuClause::round(g);
+    const AlgoGPAP::Stats s = InterfaceTestGpuClause::gpap(g).stats();
+    CHECK(made == 0 && !s.built && !s.failed && s.rounds == 0);
+    LOG(V2_INFO, "testGpapOffStaysIdle: ok\n");
+}
+
+// -gpap=1: the first round after the formula came makes the API and builds the engine over the
+// formula, once; a round before the formula came does neither. Each round with the engine up counts
+// the shared clauses it took, and nothing comes back yet.
+static void testGpapBuildsEngineOnce(mgi::DeferredAPI &api) {
+    int made = 0;
+    GpuClauseInterface g([&]() -> mgi::DeferredAPI & { made++; return api; }, gpapParams(true), false);
+    InterfaceTestGpuClause::round(g);
+    CHECK(made == 0 && !InterfaceTestGpuClause::gpap(g).stats().built);
+    g.insertOriginalClauses(kPayload.data(), kPayload.size());
+    InterfaceTestGpuClause::round(g);
+    AlgoGPAP::Stats s = InterfaceTestGpuClause::gpap(g).stats();
+    CHECK(made == 1 && s.built && !s.failed && s.vars == 5 && s.clauses == 3 && s.deviceBytes > 0 && s.rounds == 1);
+    shareTwoClauses(g);
+    InterfaceTestGpuClause::round(g);
+    s = InterfaceTestGpuClause::gpap(g).stats();
+    CHECK(made == 1 && s.rounds == 2 && s.sharedClauses == 2 && s.sharedLits == 5);
+    CHECK(InterfaceTestGpuClause::gpap(g).pullResolveFromGPU().empty());
+    LOG(V2_INFO, "testGpapBuildsEngineOnce: ok\n");
+}
+
+// 120,000 distinct clauses of 3 literals over 3,009 variables: 1.4 MB of literals.
+static std::vector<int> bigPayload() {
+    std::vector<int> payload;
+    for (int i = 0; i < 120000; i++) {
+        payload.insert(payload.end(), {i % 997 + 1, -(998 + i % 1003), 2001 + i % 1009, 0});
+    }
+    return payload;
+}
+
+// The job goes on without GPAP when GPAP cannot start: making the API throws (any exception: MGI's
+// kernel loader lets OpenCL's own escape), or the engine does not fit the memory -gpap-mem gives it
+// (9 MiB here, 1 MiB after the plug's own buffers, against a 1.4 MB formula; the default fits).
+// Either way no later round tries again.
+static void testGpapFailsOnce(mgi::DeferredAPI &api) {
+    for (bool standard : {true, false}) {
+        int asked = 0;
+        GpuClauseInterface g([&]() -> mgi::DeferredAPI & {
+            asked++;
+            if (standard) throw std::runtime_error("no device");
+            throw 42;
+        }, gpapParams(true), false);
+        g.insertOriginalClauses(kPayload.data(), kPayload.size());
+        InterfaceTestGpuClause::round(g);
+        InterfaceTestGpuClause::round(g);
+        const AlgoGPAP::Stats s = InterfaceTestGpuClause::gpap(g).stats();
+        CHECK(asked == 1 && s.failed && !s.built && s.rounds == 0);
+        shareTwoClauses(g);   // GPAP gave up: what sharing brings is not kept
+        CHECK(InterfaceTestGpuClause::selection(g, 1000).empty());
+    }
+    const std::vector<int> big = bigPayload();
+    for (int memMiB : {9, 2048}) {
+        int made = 0;
+        GpuClauseInterface g([&]() -> mgi::DeferredAPI & { made++; return api; }, gpapParams(true, memMiB), false);
+        g.insertOriginalClauses(big.data(), big.size());
+        InterfaceTestGpuClause::round(g);
+        InterfaceTestGpuClause::round(g);
+        const AlgoGPAP::Stats s = InterfaceTestGpuClause::gpap(g).stats();
+        if (memMiB == 9) CHECK(made == 1 && s.failed && !s.built && s.rounds == 0);
+        else CHECK(made == 1 && !s.failed && s.built && s.clauses == 120000 && s.rounds == 2);
+    }
+    LOG(V2_INFO, "testGpapFailsOnce: ok\n");
+}
+
+// A job that ends before its first round never makes the API or builds the engine (requestStop).
+static void testGpapStopBeforeBuild(mgi::DeferredAPI &api) {
+    int made = 0;
+    AlgoGPAP a([&]() -> mgi::DeferredAPI & { made++; return api; }, true, size_t(2048) << 20);
+    a.setFormula(std::vector<int>(kPayload));
+    a.requestStop();
+    a.pushClausesToGpu(mgi::span<const int>(kPayload));
+    CHECK(made == 0 && !a.stats().built && a.stats().rounds == 0);
+    LOG(V2_INFO, "testGpapStopBeforeBuild: ok\n");
+}
+
+// GpuClauseInterface::stopBackgroundThreads asks the round threads to stop and returns at once, true
+// once they are gone: the job polls it, so that its destructor never waits on a GPU step. Idle
+// threads notice within a 10 ms step of their pause. A step in flight (here making the API, which
+// takes 1 s) finishes first, and the round then builds nothing.
+static void testInterfaceStopsWithoutWaiting(mgi::DeferredAPI &api) {
+    {
+        GpuClauseInterface g(api, gpapParams(true), true);
+        usleep(20 * 1000);   // the threads are in their first round or the pause after it
+        const float t0 = Timer::elapsedSeconds();
+        const bool stopped = g.stopBackgroundThreads();
+        CHECK(Timer::elapsedSeconds() - t0 < 0.05);   // it does not wait
+        CHECK(!stopped);
+        while (!g.stopBackgroundThreads()) usleep(1000);
+        CHECK(Timer::elapsedSeconds() - t0 < 0.2);
+    }
+    {
+        std::atomic_int made{0};
+        GpuClauseInterface g([&]() -> mgi::DeferredAPI & {
+            made++;
+            usleep(1000 * 1000);
+            return api;
+        }, gpapParams(true), true);
+        g.insertOriginalClauses(kPayload.data(), kPayload.size());
+        while (made == 0) usleep(1000);   // the round thread is making the API (its next round)
+        const float t0 = Timer::elapsedSeconds();
+        CHECK(!g.stopBackgroundThreads() && Timer::elapsedSeconds() - t0 < 0.05);
+        while (!g.stopBackgroundThreads()) usleep(1000);
+        CHECK(Timer::elapsedSeconds() - t0 < 1.5 && made == 1 && !InterfaceTestGpuClause::gpap(g).stats().built);
+    }
+    LOG(V2_INFO, "testInterfaceStopsWithoutWaiting: ok\n");
+}
+
+// Clauses from sharing reach MGI's pre-buffer as clauses, and a round hands GPAP a page of them. A
+// sharing buffer holds its clauses back to back, while the pre-buffer ends each one with a 0.
+static void testSharedClausesReachPreBuffer(mgi::DeferredAPI &api) {
+    GpuClauseInterface g(api, gpapParams(true), false);
+    g.insertOriginalClauses(kPayload.data(), kPayload.size());
+    InterfaceTestGpuClause::round(g);   // builds the engine
+    std::vector<int> c1 = {1, 2}, c2 = {-2, 3}, c3 = {-3, 4, 5};
+    BufferBuilder builder(-1, 256, false);
+    CHECK(builder.append(Mallob::Clause(c1.data(), 2, 2)) && builder.append(Mallob::Clause(c2.data(), 2, 2)) &&
+          builder.append(Mallob::Clause(c3.data(), 3, 3)));
+    std::vector<int> buffer = builder.extractBuffer();
+    BufferReader reader(buffer.data(), buffer.size(), 256, false);
+    g.insertClausesFromSharing(reader);
+    CHECK(sortedClauses(InterfaceTestGpuClause::selection(g, 1000)) ==
+          std::vector<std::vector<int>>({{-3, 4, 5}, {-2, 3}, {1, 2}}));
+    InterfaceTestGpuClause::round(g);
+    const AlgoGPAP::Stats s = InterfaceTestGpuClause::gpap(g).stats();
+    CHECK(s.rounds == 2 && s.sharedClauses == 3 && s.sharedLits == 7);
+    LOG(V2_INFO, "testSharedClausesReachPreBuffer: ok\n");
+}
+
+// Jobs of one process (the preprocessing actors of -mono-app=SATWITHPRE) build their engines at the
+// same time, each on its own MGI API: every build succeeds.
+static void testGpapBuildsConcurrently() {
+    const int n = 4;
+    const std::vector<int> big = bigPayload();
+    std::vector<std::unique_ptr<GpuClauseInterface>> gs;
+    for (int i = 0; i < n; i++) {
+        gs.emplace_back(new GpuClauseInterface(GpuApiSource::Make(), gpapParams(true), false));
+        gs.back()->insertOriginalClauses(big.data(), big.size());
+    }
+    std::vector<std::thread> threads;
+    for (auto &g : gs) threads.emplace_back([&g]() { InterfaceTestGpuClause::round(*g); });
+    for (auto &t : threads) t.join();
+    for (auto &g : gs) CHECK(InterfaceTestGpuClause::gpap(*g).stats().built);
+    threads.clear();
+    for (auto &g : gs) threads.emplace_back([&g]() { g.reset(); });   // freed at once, as jobs end
+    for (auto &t : threads) t.join();
+    LOG(V2_INFO, "testGpapBuildsConcurrently: ok\n");
+}
+
+// The engine keeps what it needs of the formula, so once it is built AlgoGPAP holds no copy, and a
+// formula handed over again (a solver restart hands it over again) is not kept either.
+static void testGpapKeepsNoFormulaCopy(mgi::DeferredAPI &api) {
+    int made = 0;
+    AlgoGPAP a([&]() -> mgi::DeferredAPI & { made++; return api; }, true, size_t(2048) << 20);
+    const std::vector<int> none;
+    a.setFormula(std::vector<int>(kPayload));
+    a.pushClausesToGpu(mgi::span<const int>(none));
+    CHECK(a.stats().built && !InterfaceTestAlgoGPAP::holdsFormula(a));
+    a.setFormula(std::vector<int>(kPayload));
+    a.pushClausesToGpu(mgi::span<const int>(none));
+    CHECK(made == 1 && a.stats().clauses == 3 && !InterfaceTestAlgoGPAP::holdsFormula(a));
+    LOG(V2_INFO, "testGpapKeepsNoFormulaCopy: ok\n");
+}
+
+// A GPAP build's job hooks its GPU interface into sharing only with -gpap=1: with -gpap=0 sharing runs
+// as in a build without a GPU (ForkedSatJob). The interface's hook replaces the cross-job sharing's.
+static void testInterfaceInUseOnlyWithGpap(mgi::DeferredAPI &api) {
+    GpuClauseInterface off(api, gpapParams(false), false), on(api, gpapParams(true), false);
+    CHECK(!off.inUse() && on.inUse());
+    LOG(V2_INFO, "testInterfaceInUseOnlyWithGpap: ok\n");
+}
+
 int main(int argc, char *argv[]) {
     MyMpi::init();
     Timer::init();
     Process::init(0);
     Random::init(rand(), rand());
     Logger::init(0, V5_DEBG);
+    ProcessWideThreadPool::init(4);   // the GPU interface's round threads
 
+    // First, before anything else opens OpenCL: the race is on the process's first use.
+    testApiSourcesMakeConcurrently();
     testOwnPlugKnownAnswer();
     testHookWithOwnPlug();
 
     mgi::DeferredAPI api = mgi::initMGI();
     testMgiGpuBasics(api);
+    testMgiGpuBudgetIsHard(api);
     testMgiKnownAnswer(api);
+    testSharedPlug(api);
+    testFormulaClausesFromPayload();
+    testApiSourceMakesOnFirstUse(api);
+    testInterfaceMakesNoApiWhenCreated(api);
+    testGpapOffStaysIdle(api);
+    testInterfaceInUseOnlyWithGpap(api);
+    testGpapBuildsEngineOnce(api);
+    testSharedClausesReachPreBuffer(api);
+    testGpapFailsOnce(api);
+    testGpapBuildsConcurrently();
+    testGpapStopBeforeBuild(api);
+    testGpapKeepsNoFormulaCopy(api);
+    testInterfaceStopsWithoutWaiting(api);
 
     std::string dir = "instances";
     bool compare = false;

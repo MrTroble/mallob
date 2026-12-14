@@ -366,21 +366,14 @@ if(MALLOB_USE_GPAP)
     if(NOT MALLOB_USE_GPU OR NOT MALLOB_GPU_API STREQUAL "OPENCL")
         message(FATAL_ERROR "MALLOB_USE_GPAP needs MALLOB_USE_GPU=1 with the OpenCL API")
     endif()
-    # MGI does its GPU work only in an assert build: elsewhere MGI_DB_CHECK compiles its OpenCL
-    # calls out, and GPAP would read back memory nothing ever wrote.
-    if(NOT MALLOB_ASSERT AND NOT MALLOB_ASSERT_HEAVY AND NOT CMAKE_BUILD_TYPE MATCHES DEBUG)
-        message(FATAL_ERROR "MALLOB_USE_GPAP needs MALLOB_ASSERT=1 (or MALLOB_ASSERT_HEAVY): "
-                            "without it MGI compiles its GPU calls out")
-    endif()
     set(GPAP_WITH_CUDA OFF CACHE BOOL "" FORCE)
     set(GPAP_SHARED OFF CACHE BOOL "" FORCE)
     set(GPAP_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-    # GPAP's mallob-mgi branch, pinned by commit until it is merged into GPAP's main (main lacks
-    # GPAP_WITH_CUDA and the host-plug API). To build against a local GPAP checkout instead, pass
-    # -DFETCHCONTENT_SOURCE_DIR_GPAP=<checkout>.
+    # GPAP 0.5.0, the first release with the host-plug API this integration uses. To build against
+    # a local GPAP checkout instead, pass -DFETCHCONTENT_SOURCE_DIR_GPAP=<checkout>.
     FetchContent_Declare(gpap
         GIT_REPOSITORY https://github.com/yogevshalmon/gpap
-        GIT_TAG        eb641cce7b3f6792a6d0552930782dab647b1f3e
+        GIT_TAG        v0.5.0
         SOURCE_SUBDIR  cpp)
     FetchContent_MakeAvailable(gpap)
     # MGI's loader reads kernels from <dispatch path>/<file> at run time.
@@ -450,7 +443,10 @@ new_test(bidirectional_pipe "${BASE_INCLUDES}" mallob_core)
 new_test(bidirectional_pipe_shmem "${BASE_INCLUDES}" mallob_core)
 
 if(MALLOB_USE_GPU)
+# mgi_base tests ReBaR, which a GPAP build does not hold (gpu_clause_interface.hpp)
+if(NOT MALLOB_USE_GPAP)
 new_test(mgi_base "${BASE_INCLUDES}" mallob_corepluscomm)
+endif()
 if(MALLOB_USE_GPAP)
 new_test(gpap_mgi "${BASE_INCLUDES}" mallob_corepluscomm)
 endif()

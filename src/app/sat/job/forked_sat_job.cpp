@@ -39,8 +39,7 @@
 std::atomic_int ForkedSatJob::_static_subprocess_index = 1;
 
 ForkedSatJob::ForkedSatJob(const Parameters& params, const JobSetup& setup, AppMessageTable& table) : 
-        BaseSatJob(params, setup, table), deferredAPI(mgi::initMGI()),
-        _gpu_clauses(deferredAPI, params) {
+        BaseSatJob(params, setup, table), _gpu_clauses(GpuApiSource::Make(), params) {
     _subproc_idx = _static_subprocess_index.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -75,7 +74,7 @@ void ForkedSatJob::doStartSolver() {
 
     if (!_initialized) {
         _clause_comm.reset(new AnytimeSatClauseCommunicator(_params, this));
-        _clause_comm->setGpuClauseInterface(&_gpu_clauses);
+        if (_gpu_clauses.inUse()) _clause_comm->setGpuClauseInterface(&_gpu_clauses);
     }
 
     _solver.reset(new SatProcessAdapter(
@@ -89,7 +88,8 @@ void ForkedSatJob::doStartSolver() {
 
     // Forward original problem clauses to GPU Clause interface
     assert(!desc.isRevisionIncomplete(0)); // TODO catch / (how to?) handle
-    _gpu_clauses.insertOriginalClauses(desc.getFormulaPayload(0), desc.getFormulaPayloadSize(0));
+    _gpu_clauses.insertOriginalClauses(desc.getFormulaPayload(0), desc.getFormulaPayloadSize(0),
+        _params.compressFormula());
 
     loadIncrements();
 
@@ -154,6 +154,7 @@ void ForkedSatJob::appl_resume() {
 }
 
 void ForkedSatJob::appl_terminate() {
+    _gpu_clauses.stopBackgroundThreads(); // the GPU's round threads wind down while the job ends
     if (!_initialized) return;
 
     _core_alloc.returnAllCores();
@@ -310,6 +311,8 @@ void ForkedSatJob::appl_dumpStats() {
 bool ForkedSatJob::appl_isDestructible() {
     // Wrong state?
     if (getState() != PAST) return false;
+    // A GPU round still running? The destructor would wait for it, past the main thread's watchdog.
+    if (!_gpu_clauses.stopBackgroundThreads()) return false;
     // Not initialized (yet)?
     if (!_initialized) {
         // In this state, we still need to clear any deferred messages,
