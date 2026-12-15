@@ -62,6 +62,13 @@ namespace mgi
         cl_mem stagingBuffer;
     };
 
+
+    struct KernelPack {
+        std::unique_lock<std::shared_mutex> lock;
+        cl_kernel kernel;
+    };
+
+
     class OCLDeferredAPI
     {
         OCLSetup init;
@@ -110,29 +117,31 @@ namespace mgi
             free(queuePtr);
         }
 
-        cl_kernel selectKernel(const std::string &name, Kernel program)
+        KernelPack selectKernel(const std::string &name, Kernel program)
         {
+            KernelPack pack{std::unique_lock<std::shared_mutex>(kernelCache.mutex)};
             {
-                std::shared_lock sharedLock(kernelCache.mutex);
                 const auto iter = kernelCache.map.find(name);
                 if (iter != std::end(kernelCache.map))
                 {
                     const auto &simpleMap = iter->second;
                     for (auto [p, kernel] : simpleMap)
                     {
-                        if (p == program)
-                            return kernel;
+                        if (p == program) {
+                            pack.kernel = kernel;
+                            return pack;
+                        }
                     }
                 }
             }
-            std::lock_guard lock(kernelCache.mutex);
             auto &simpelMap = kernelCache.map[name];
             const auto compiled = programs[program.internal].get();
             cl_int error;
             const auto func = clCreateKernel(compiled, name.c_str(), &error);
             MGI_ERROR_CHECK(error, "Could not create kernel with name '%s' and id %u", return {}, name.c_str(), program.internal);
             simpelMap.emplace_back(program, func);
-            return func;
+            pack.kernel = func;
+            return pack;
         }
 
     public:
@@ -201,6 +210,7 @@ namespace mgi
                 typesToInsert.emplace_back(Memory{(size_t)buffer}, info.type);
                 if (info.initialMemory == nullptr || info.initialSize == 0)
                     continue;
+                assert(info.initialSize <= info.size);
                 if (isHostAccessable(info.type))
                 { // TODO: This can be segregated earlier for more performance
                     cl_event event{};
@@ -221,7 +231,7 @@ namespace mgi
                                  "Could not enqueue write on allocate!");
 
                     cl_event event{};
-                    MGI_DB_CHECK(clEnqueueCopyBuffer(queue, stagingBuffer, buffer, 0, 0, info.size, 1, &writeToStagingEvent, &event),
+                    MGI_DB_CHECK(clEnqueueCopyBuffer(queue, stagingBuffer, buffer, 0, 0, info.initialSize, 1, &writeToStagingEvent, &event),
                                  "Copy buffer in allocation failed!");
                     events.push_back(event);
                 }
@@ -394,23 +404,20 @@ namespace mgi
             cl_int error{};
             std::vector<Task> returnTasks(tasks.size());
             uint32_t index{};
-            uint32_t dependencyAmount = (strategy.type == TaskStrategyType::OutOfOrder ? 0 : 1);
             std::vector<cl_event> dependencyNext;
             for (const auto &task : tasks)
             {
                 // Cache is reused! To bad!
                 const auto mainKernel = selectKernel(task.function, task.kernel);
-                const auto kernel = clCloneKernel(mainKernel, &error);
-                MGI_DB_CHECK(error, "Could not clone Kernel!"); // To bad clone needed ... parameter caching needed!
                 uint32_t argID = 0;
                 for (auto desc : task.descriptor.memory)
                 {
                     MGI_DB_CHECK(!(bool)desc, "Descriptor memory is not valid! ID: %u", argID);
-                    MGI_DB_CHECK(clSetKernelArg(kernel, argID++, sizeof(cl_mem), &desc),
+                    MGI_DB_CHECK(clSetKernelArg(mainKernel.kernel, argID++, sizeof(cl_mem), &desc),
                                  "Could not set kernel %s arguments for descriptors!", task.function.c_str());
                 }
                 dependencyNext.clear();
-                if (strategy.type == TaskStrategyType::OutOfOrder && index != 0)
+                if (strategy.type == TaskStrategyType::Lockstep && index != 0)
                 {
                     dependencyNext.push_back(((cl_event *)returnTasks.data())[index - 1]);
                 }
@@ -423,7 +430,7 @@ namespace mgi
                 }
                 // Must be nullptr ... to bad that the api is shit!
                 cl_event *dependencyChain = dependencyNext.empty() ? nullptr : dependencyNext.data();
-                MGI_DB_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, nullptr, task.range, task.groupSizes, dependencyNext.size(),
+                MGI_DB_CHECK(clEnqueueNDRangeKernel(queue, mainKernel.kernel, 3, nullptr, task.range, task.groupSizes, dependencyNext.size(),
                                                     dependencyChain, (cl_event *)(returnTasks.data() + index)),
                              "Could not enqueue kernel %s", task.function.c_str());
                 index++;
