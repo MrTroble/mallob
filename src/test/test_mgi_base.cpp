@@ -1,4 +1,8 @@
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <thread>
+#undef MALLOB_USE_GPAP
 #include "mpi.h"
 #include "util/random.hpp"
 #include "util/logger.hpp"
@@ -85,6 +89,54 @@ inline std::pair<std::vector<int>, std::vector<uint32_t>> mgi_generate(const std
     sizeX = values.size();
     return {assig, starts};
 }
+
+#ifdef MGI_API_OCL_HOST
+static void CL_CALLBACK markDestroyed(cl_mem, void *destroyed)
+{
+    static_cast<std::atomic<bool> *>(destroyed)->store(true);
+}
+
+inline bool waitFor(const std::atomic<bool> &flag)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!flag && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return flag;
+}
+
+inline cl_uint referenceCount(Task task)
+{
+    cl_uint count = 0;
+    MGI_DB_CHECK(clGetEventInfo((cl_event)task.internal, CL_EVENT_REFERENCE_COUNT, sizeof(count), &count, nullptr),
+                 "Could not read the event's reference count!");
+    return count;
+}
+
+void testFreeObj(DeferredAPI &deferred, Task sampleTask)
+{
+    LOG(V2_INFO, "Start freeObj Testing!\n");
+    const std::array allocs = {AllocationInfo{{}, MemoryType::DeviceLocal, 128}};
+    const auto memory = deferred.allocate(allocs).at(0);
+    assert(memory);
+    std::atomic<bool> destroyed{false};
+    MGI_DB_CHECK(clSetMemObjectDestructorCallback((cl_mem)memory.internal, &markDestroyed, &destroyed),
+                 "Could not set the destructor callback!");
+    deferred.freeObj(memory);
+    const bool wasDestroyed = waitFor(destroyed);
+    assert(wasDestroyed);
+    LOG(V2_INFO, "Memory destroyed by freeObj\n");
+
+    const auto event = (cl_event)sampleTask.internal;
+    MGI_DB_CHECK(clRetainEvent(event), "Could not retain the event!");
+    const auto before = referenceCount(sampleTask);
+    deferred.freeObj(sampleTask);
+    const auto after = referenceCount(sampleTask);
+    LOG(V2_INFO, "Task reference count before freeObj: %u, after: %u\n", before, after);
+    assert(after + 1 == before);
+    MGI_DB_CHECK(clReleaseEvent(event), "Could not release the event!");
+    LOG(V2_INFO, "freeObj finished!\n");
+}
+#endif
 
 void testRoutine()
 {
@@ -182,7 +234,9 @@ void testRoutine()
     }
     LOG(V2_INFO, "Memory Write finished!\n");
 
-    
+#ifdef MGI_API_OCL_HOST
+    testFreeObj(deferred, tasksOut[0]);
+#endif
 
     LOG(V2_INFO, "GPU Clause Interface test\n");
 

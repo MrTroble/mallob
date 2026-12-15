@@ -99,6 +99,17 @@ namespace mgi
 #endif
         }
 
+        typename BaseMap::mapped_type extract(const typename BaseMap::key_type &key)
+        {
+            std::lock_guard localGuard(mutex);
+            const auto iter = map.find(key);
+            if (iter == std::end(map))
+                return {};
+            auto value = std::move(iter->second);
+            map.erase(iter);
+            return value;
+        }
+
         const typename BaseMap::mapped_type operator[](typename BaseMap::key_type &&key) const
         {
             std::shared_lock localGuard(mutex);

@@ -482,11 +482,13 @@ namespace mgi
         }
 
         inline void freeObj(Memory memory) {
-            MGI_DB_CHECK(clRetainMemObject((cl_mem)memory.internal), "Free failed!");
+            delete perMemoryMutex.extract(memory);
+            typesCreated.extract(memory);
+            MGI_DB_CHECK(clReleaseMemObject((cl_mem)memory.internal), "Free failed!");
         }
 
         inline void freeObj(Task task) {
-            MGI_DB_CHECK(clRetainEvent((cl_event)task.internal), "Free failed!");
+            MGI_DB_CHECK(clReleaseEvent((cl_event)task.internal), "Free failed!");
         }
     };
 

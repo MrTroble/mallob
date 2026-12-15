@@ -83,7 +83,7 @@ namespace mgi
         const auto kernelShared = mgi::wholeFile<std::string>(MALLOB_SUBPROC_DISPATCH_PATH "/mgi_kernel/MGIShared.hpp");
         cl::Program kernelSharedProgram(api->init.context, kernelShared);
 
-        std::vector<cl::Program> defaultIncludePrograms{kernelDefsProgram, kernelShared};
+        std::vector<cl::Program> defaultIncludePrograms{kernelDefsProgram, kernelSharedProgram};
         std::vector<std::string> defaultIncludeNames{"MGIKernelDefs.hpp", "MGIShared.hpp"};
         const std::string compilerOptions = compilerOptionsFor(api->init);
         LOG(V3_VERB, "MGI kernel options for %s: %s\n", file.c_str(), compilerOptions.c_str());
