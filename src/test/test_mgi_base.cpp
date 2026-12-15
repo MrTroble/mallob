@@ -185,6 +185,7 @@ struct PackedAllocationStrategy : public AllocationStrategy
         return lastRegions;
     }
 };
+#endif
 
 void testAllocationStrategy(DeferredAPI &deferred)
 {
@@ -245,7 +246,73 @@ void testAllocationStrategy(DeferredAPI &deferred)
         deferred.freeObj(memory);
     LOG(V2_INFO, "AllocationStrategy finished!\n");
 }
-#endif
+
+void testReadWholeMemory(DeferredAPI &deferred)
+{
+    LOG(V2_INFO, "Start whole memory read Testing!\n");
+    const char data[] = "WholeMemoryReadTestData-0123456789";
+    constexpr size_t dataSize = sizeof(data);
+    const std::vector<AllocationInfo> infos = {
+        {{}, MemoryType::Global, dataSize, data, dataSize},
+        {{}, MemoryType::DeviceLocal, dataSize, data, dataSize},
+        {{}, MemoryType::Constant, dataSize, data, dataSize},
+    };
+    const auto memories = deferred.allocate(infos);
+    assert(memories.size() == infos.size());
+
+    const std::array whole = {ReadInfo{SIZE_MAX}};
+    for (const auto memory : memories)
+    {
+        const auto readData = deferred.readMemory(memory, whole);
+        assert(readData.ptr.size() == 1);
+        assert(readData.ptr[0] != nullptr);
+        assert(std::memcmp(readData.ptr[0], data, dataSize) == 0);
+    }
+    LOG(V2_INFO, "Whole read finished!\n");
+
+    constexpr size_t offset = 5;
+    const std::array fromOffset = {ReadInfo{SIZE_MAX, offset}};
+    for (const auto memory : memories)
+    {
+        const auto readData = deferred.readMemory(memory, fromOffset);
+        assert(readData.ptr.size() == 1);
+        assert(std::memcmp(readData.ptr[0], data + offset, dataSize - offset) == 0);
+    }
+    LOG(V2_INFO, "Whole read from an offset finished!\n");
+
+    const std::array mixed = {ReadInfo{SIZE_MAX}, ReadInfo{4, 3}};
+    for (const auto memory : memories)
+    {
+        const auto readData = deferred.readMemory(memory, mixed);
+        assert(readData.ptr.size() == 2);
+        assert(std::memcmp(readData.ptr[0], data, dataSize) == 0);
+        assert(std::memcmp(readData.ptr[1], data + 3, 4) == 0);
+    }
+    LOG(V2_INFO, "Mixed read finished!\n");
+
+    const char other[] = "NeighbourInTheSameSlab";
+    const std::vector<AllocationInfo> packedInfos = {
+        {{}, MemoryType::Global, dataSize, data, dataSize},
+        {{}, MemoryType::Global, sizeof(other), other, sizeof(other)},
+    };
+    PackedAllocationStrategy strategy;
+    const auto packed = deferred.allocate(packedInfos, strategy);
+    assert(packed.size() == packedInfos.size());
+    {
+        const auto readData = deferred.readMemory(packed[0], whole);
+        assert(std::memcmp(readData.ptr[0], data, dataSize) == 0);
+    }
+    {
+        const auto readData = deferred.readMemory(packed[1], whole);
+        assert(std::memcmp(readData.ptr[0], other, sizeof(other)) == 0);
+    }
+
+    for (const auto memory : memories)
+        deferred.freeObj(memory);
+    for (const auto memory : packed)
+        deferred.freeObj(memory);
+    LOG(V2_INFO, "Whole memory read finished!\n");
+}
 
 void testRoutine()
 {
@@ -345,8 +412,10 @@ void testRoutine()
 
 #ifdef MGI_API_OCL_HOST
     testFreeObj(deferred, tasksOut[0]);
-    testAllocationStrategy(deferred);
 #endif
+
+    testAllocationStrategy(deferred);
+    testReadWholeMemory(deferred);
 
     LOG(V2_INFO, "GPU Clause Interface test\n");
 

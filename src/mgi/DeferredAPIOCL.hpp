@@ -360,11 +360,12 @@ namespace mgi
                 for (const auto &info : reads)
                 {
                     cl_int error{};
-                    const auto ptr = clEnqueueMapBuffer(queue, (cl_mem)memory.internal, false, CL_MAP_READ, info.offset, info.size,
+                    const auto size = info.size == SIZE_MAX ? entry.memSize - info.offset : info.size;
+                    const auto ptr = clEnqueueMapBuffer(queue, (cl_mem)memory.internal, false, CL_MAP_READ, info.offset, size,
                                                         0, nullptr, events.data() + index++, &error);
                     MGI_ERROR_CHECK(error, "Could not map global at offset %u with size %u",
                                     return {},
-                                    info.offset, info.size);
+                                    info.offset, size);
                     readLock.ptr.push_back(ptr);
                 }
             }
@@ -376,7 +377,10 @@ namespace mgi
                 static constexpr size_t ALIGNMENT = 64; // TODO Revisit
                 for (size_t i = 0; i < reads.size(); i++)
                 {
-                    size_t oldSize = reads[i].size;
+                    auto oldSize = reads[i].size;
+                    if(oldSize == SIZE_MAX) {
+                        oldSize = entry.memSize - reads[i].offset;
+                    }
                     // Alignment
                     oldSize += ALIGNMENT - (oldSize % ALIGNMENT);
                     beginOffset[i] = slabAllocated;
@@ -395,7 +399,8 @@ namespace mgi
                 {
                     const auto &info = reads[i];
                     const auto offset = beginOffset[i];
-                    MGI_ERROR_CHECK(clEnqueueCopyBuffer(queue, (cl_mem)memory.internal, stagingBuffer, info.offset, offset, info.size, 0, nullptr, events.data() + i),
+                    const auto size = info.size == SIZE_MAX ? (entry.memSize - info.offset) : info.size;
+                    MGI_ERROR_CHECK(clEnqueueCopyBuffer(queue, (cl_mem)memory.internal, stagingBuffer, info.offset, offset, size, 0, nullptr, events.data() + i),
                                     "Copy to staging for read failed!", {free(clearData); return {}; });
                 }
                 cl_event mapEvent{};
