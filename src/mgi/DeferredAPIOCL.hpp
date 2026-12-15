@@ -85,14 +85,27 @@ namespace mgi
     };
 
 
+    // Shared between the map and every thread that is currently using the memory.
+    struct MemoryState
+    {
+        std::shared_mutex mutex;
+        bool freed = false; // guarded by mutex
+    };
+
+    struct MemoryEntry
+    {
+        MemoryType type = MemoryType::Global;
+        size_t memSize = 0;
+        std::shared_ptr<MemoryState> state;
+    };
+
     class OCLDeferredAPI
     {
         OCLSetup init;
         std::vector<size_t> alignmentsPerDevice; // sub-buffer origin alignment in bytes, indexed like init.devicesUsed
         KernelLoader loader;
         std::vector<cl::Program> programs;
-        ProtectedMap<std::unordered_map<Memory, MemoryType>> typesCreated;
-        ProtectedMap<std::unordered_map<Memory, std::shared_mutex *>> perMemoryMutex;
+        ProtectedMap<std::unordered_map<Memory, MemoryEntry>> memoryInfo;
         ProtectedMap<std::unordered_map<std::string, std::vector<std::pair<Kernel, cl_kernel>>>> kernelCache;
 
         friend class KernelLoader;
@@ -260,12 +273,13 @@ namespace mgi
             buffersToRetain.reserve(infos.size());
             OnExit stagingBuffersRetain([&]()
                                         { for(const auto stager : buffersToRetain) clReleaseMemObject(stager); });
-            std::vector<std::pair<Memory, MemoryType>> typesToInsert;
+            std::vector<std::pair<Memory, MemoryEntry>> entriesToInsert;
+            entriesToInsert.reserve(infos.size());
             for (size_t i = 0; i < infos.size(); i++)
             {
                 const auto &info = infos[i];
                 const auto buffer = subBuffers[i];
-                typesToInsert.emplace_back(Memory{(size_t)buffer}, info.type);
+                entriesToInsert.emplace_back(Memory{(size_t)buffer}, MemoryEntry{info.type, info.size, std::make_shared<MemoryState>()});
                 if (info.initialMemory == nullptr || info.initialSize == 0)
                     continue;
                 assert(info.initialSize <= info.size);
@@ -301,16 +315,8 @@ namespace mgi
                 events.clear();
             }
 
-            std::vector<std::pair<Memory, std::shared_mutex *>> mutexArray(subBuffers.size());
-            size_t index = 0;
-            for (auto &[mem, mutexPtr] : mutexArray)
-            {
-                mem = Memory{(size_t)subBuffers[index]};
-                mutexPtr = new std::shared_mutex;
-                index++;
-            }
-            this->perMemoryMutex.insert(mutexArray.begin(), mutexArray.end());
-            this->typesCreated.insert(typesToInsert.begin(), typesToInsert.end());
+            // Type and mutex are published together, so a lookup never sees one without the other.
+            this->memoryInfo.insert(entriesToInsert.begin(), entriesToInsert.end());
 
             std::vector<Memory> memories(subBuffers.size());
             std::transform(subBuffers.begin(), subBuffers.end(), memories.begin(), [](cl_mem mem)
@@ -321,14 +327,28 @@ namespace mgi
         ReadLock readMemory(Memory memory, span<const ReadInfo> reads)
         {
             assert(!reads.empty());
-            ReadLock readLock(std::shared_lock(*this->perMemoryMutex[memory]));
+            MemoryEntry entry;
+            if (!memoryInfo.tryGet(memory, entry))
+            {
+                LOG(V0_CRIT, "readMemory on an unknown or already freed memory!\n");
+                assert(false);
+                return {};
+            }
+            // The aliasing constructor shares ownership of the whole state, so the mutex outlives the ReadLock.
+            ReadLock readLock(std::shared_ptr<std::shared_mutex>(entry.state, &entry.state->mutex));
+            if (entry.state->freed)
+            { // freeObj won the race between our lookup and acquiring the lock
+                LOG(V0_CRIT, "readMemory on a memory that was freed concurrently!\n");
+                assert(false);
+                return {};
+            }
             readLock.ptr.reserve(reads.size());
             cl_int error{};
             const auto queue = selectQueue();
             std::vector<cl_event> events(reads.size());
             mgi::OnExit raiiEventsHandle([&]()
                                          { for(auto event : events) clReleaseEvent(event); });
-            if (isHostAccessable(typesCreated[memory]))
+            if (isHostAccessable(entry.type))
             {
                 size_t index = 0;
                 // This is shit, have locally cached versions
@@ -398,14 +418,26 @@ namespace mgi
                 return;
             const auto queue = selectQueue();
             const auto buffer = (cl_mem)memory.internal;
-            const auto type = typesCreated[memory];
-            if (isHostAccessable(type))
+            MemoryEntry entry;
+            if (!memoryInfo.tryGet(memory, entry))
+            {
+                LOG(V0_CRIT, "writeMemory on an unknown or already freed memory!\n");
+                assert(false);
+                return;
+            }
+            if (isHostAccessable(entry.type))
             {
                 std::vector<cl_event> events(updates.size());
                 mgi::OnExit raiiEventsHandle([&]()
                                              { for(auto event : events) clReleaseEvent(event); });
                 size_t idx = 0;
-                std::lock_guard lockWrite(*perMemoryMutex[memory]);
+                std::lock_guard lockWrite(entry.state->mutex);
+                if (entry.state->freed)
+                {
+                    LOG(V0_CRIT, "writeMemory on a memory that was freed concurrently!\n");
+                    assert(false);
+                    return;
+                }
                 for (const auto &info : updates)
                 {
                     MGI_DB_CHECK(clEnqueueWriteBuffer(queue, buffer, false, info.destinationOffset, info.size, info.data, 0, nullptr, &events[idx++]),
@@ -443,7 +475,13 @@ namespace mgi
                 // The handles are gone; null them so the scope-exit guard cannot release them twice.
                 std::fill(events.begin(), events.end(), nullptr);
                 // TODO Check if this locking is smart!
-                std::lock_guard lockWrite(*perMemoryMutex[memory]);
+                std::lock_guard lockWrite(entry.state->mutex);
+                if (entry.state->freed)
+                {
+                    LOG(V0_CRIT, "writeMemory on a memory that was freed concurrently!\n");
+                    assert(false);
+                    return;
+                }
                 offset = 0;
                 idx = 0;
                 for (const auto &info : updates)
@@ -548,8 +586,18 @@ namespace mgi
         }
 
         inline void freeObj(Memory memory) {
-            delete perMemoryMutex.extract(memory);
-            typesCreated.extract(memory);
+            // Unpublish first: new lookups fail from here on. Threads that already looked the memory up
+            // hold their own reference to the state, so the mutex stays valid for them.
+            const auto entry = memoryInfo.extract(memory);
+            if (!entry.state)
+            {
+                LOG(V0_CRIT, "freeObj on an unknown or already freed memory!\n");
+                assert(false);
+                return;
+            }
+            // Wait for every ReadLock and writer, then mark the memory so late arrivals back off.
+            std::lock_guard<std::shared_mutex> guard(entry.state->mutex);
+            entry.state->freed = true;
             MGI_DB_CHECK(clReleaseMemObject((cl_mem)memory.internal), "Free failed!");
         }
 

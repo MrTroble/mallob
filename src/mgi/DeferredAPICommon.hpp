@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <numeric>
@@ -108,6 +109,17 @@ namespace mgi
             auto value = std::move(iter->second);
             map.erase(iter);
             return value;
+        }
+
+        // Copies the value out under the lock. Returns false if the key is unknown.
+        bool tryGet(const typename BaseMap::key_type &key, typename BaseMap::mapped_type &out) const
+        {
+            std::shared_lock localGuard(mutex);
+            const auto iter = map.find(key);
+            if (iter == std::end(map))
+                return false;
+            out = iter->second;
+            return true;
         }
 
         const typename BaseMap::mapped_type operator[](typename BaseMap::key_type &&key) const
@@ -255,12 +267,15 @@ namespace mgi
     {
         ReadLockReleaseFunc releaseFunction = &__noop_func;
         void *customData = nullptr;
+        // Keeps the mutex alive for as long as the lock exists. Declared before the lock, so it is destroyed after it.
+        std::shared_ptr<std::shared_mutex> owner;
         std::shared_lock<std::shared_mutex> lock;
         std::vector<void *> ptr;
 
         ReadLock() = default;
         ReadLock(ReadLock &&) = default;
         ReadLock(std::shared_lock<std::shared_mutex> &&lock) : lock(std::move(lock)) {}
+        ReadLock(std::shared_ptr<std::shared_mutex> mutex) : owner(std::move(mutex)), lock(*owner) {}
 
         ~ReadLock()
         {
