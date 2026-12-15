@@ -90,7 +90,7 @@ namespace mgi
 
             std::vector<cl_event> events(ptr.size());
             mgi::OnExit raiiEventsHandle([&]()
-                                         { for(auto event : events) clRetainEvent(event); });
+                                         { for(auto event : events) clReleaseEvent(event); });
             size_t index = 0;
             for (const auto mapped : ptr)
             {
@@ -106,7 +106,7 @@ namespace mgi
             if (queuePtr == nullptr || ptr.empty())
                 return;
             const auto &data = *((ClearReadDataCopy *)queuePtr);
-            clRetainMemObject(data.stagingBuffer);
+            clReleaseMemObject(data.stagingBuffer);
             free(queuePtr);
         }
 
@@ -187,12 +187,12 @@ namespace mgi
             cl_command_queue queue = selectQueue();
             std::vector<cl_event> events;
             mgi::OnExit raiiEventsHandle([&]()
-                                         { for(auto event : events) clRetainEvent(event); });
+                                         { for(auto event : events) clReleaseEvent(event); });
             events.reserve(infos.size());
             std::vector<cl_mem> buffersToRetain;
             buffersToRetain.reserve(infos.size());
             OnExit stagingBuffersRetain([&]()
-                                        { for(const auto stager : buffersToRetain) clRetainMemObject(stager); });
+                                        { for(const auto stager : buffersToRetain) clReleaseMemObject(stager); });
             std::vector<std::pair<Memory, MemoryType>> typesToInsert;
             for (size_t i = 0; i < infos.size(); i++)
             {
@@ -229,7 +229,7 @@ namespace mgi
             if(!events.empty()) {
                 MGI_DB_CHECK(clWaitForEvents(events.size(), events.data()), "Write/Map Events failed!");
                 for (auto event : events)
-                    clRetainEvent(event);
+                    clReleaseEvent(event);
                 events.clear();
             }
 
@@ -259,7 +259,7 @@ namespace mgi
             const auto queue = selectQueue();
             std::vector<cl_event> events(reads.size());
             mgi::OnExit raiiEventsHandle([&]()
-                                         { for(auto event : events) clRetainEvent(event); });
+                                         { for(auto event : events) clReleaseEvent(event); });
             if (isHostAccessable(typesCreated[memory]))
             {
                 size_t index = 0;
@@ -335,7 +335,7 @@ namespace mgi
             {
                 std::vector<cl_event> events(updates.size());
                 mgi::OnExit raiiEventsHandle([&]()
-                                             { for(auto event : events) clRetainEvent(event); });
+                                             { for(auto event : events) clReleaseEvent(event); });
                 size_t idx = 0;
                 std::lock_guard lockWrite(*perMemoryMutex[memory]);
                 for (const auto &info : updates)
@@ -355,12 +355,12 @@ namespace mgi
                 cl_int error{};
                 const auto stagingBuffer = clCreateBuffer(init.context.get(), toOCLMemoryType(MemoryType::Global), wholeSize, nullptr, &error);
                 OnExit stagingDestroy([&]()
-                                      { clRetainMemObject(stagingBuffer); });
+                                      { clReleaseMemObject(stagingBuffer); });
                 MGI_DB_CHECK(error, "Failed to create staging buffer!");
 
                 std::vector<cl_event> events(updates.size());
                 mgi::OnExit raiiEventsHandle([&]()
-                                             { for(auto event : events) clRetainEvent(event); });
+                                             { for(auto event : events) clReleaseEvent(event); });
                 size_t offset = 0;
                 size_t idx = 0;
                 for (const auto &info : updates)
@@ -371,7 +371,9 @@ namespace mgi
                 }
                 MGI_DB_CHECK(clWaitForEvents(events.size(), events.data()), "Wait for events failed!");
                 for (auto event : events)
-                    clRetainEvent(event);
+                    clReleaseEvent(event);
+                // The handles are gone; null them so the scope-exit guard cannot release them twice.
+                std::fill(events.begin(), events.end(), nullptr);
                 // TODO Check if this locking is smart!
                 std::lock_guard lockWrite(*perMemoryMutex[memory]);
                 offset = 0;
@@ -461,7 +463,7 @@ namespace mgi
             const auto queue = selectQueue();
             std::vector<cl_event> events(copyInfos.size());
             mgi::OnExit raiiEventsHandle([&]()
-                                         { for(auto event : events) clRetainEvent(event); });
+                                         { for(auto event : events) clReleaseEvent(event); });
             size_t index = 0;
             for (const auto &info : copyInfos)
             {
