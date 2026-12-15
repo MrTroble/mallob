@@ -319,7 +319,6 @@ namespace mgi
                     readLock.ptr.push_back((uint8_t *)ptr + beginOffset[i]);
                 }
                 MGI_DB_CHECK(clWaitForEvents(1, &mapEvent), "Wait event failed!");
-                MGI_DB_CHECK(clEnqueueUnmapMemObject(queue, stagingBuffer, ptr, 0, nullptr, &mapEvent), "Could not unmap staging buffer!");
             }
             MGI_DB_CHECK(clWaitForEvents(events.size(), events.data()), "Wait event failed!");
             return readLock;
