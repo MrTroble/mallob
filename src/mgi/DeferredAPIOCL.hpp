@@ -34,6 +34,22 @@ namespace mgi
         }
     }
 
+    // Sub-buffers inherit ALLOC_HOST_PTR/USE_HOST_PTR/COPY_HOST_PTR from their parent; passing them is invalid.
+    inline cl_mem_flags toOCLSubBufferFlags(MemoryType type)
+    {
+        return toOCLMemoryType(type) & ~(cl_mem_flags)(CL_MEM_ALLOC_HOST_PTR | CL_MEM_USE_HOST_PTR | CL_MEM_COPY_HOST_PTR);
+    }
+
+    // Required origin alignment (in bytes) of sub-buffers on a device.
+    // CL_DEVICE_MEM_BASE_ADDR_ALIGN is reported in bits.
+    inline size_t subBufferAlignment(const cl::Device &device)
+    {
+        cl_uint bits = 0;
+        if (clGetDeviceInfo(device(), CL_DEVICE_MEM_BASE_ADDR_ALIGN, sizeof(bits), &bits, nullptr) != CL_SUCCESS)
+            return 1;
+        return std::max<size_t>(1, bits / 8);
+    }
+
     inline TaskStatus toTaskStatus(cl_int value)
     {
         switch (value)
@@ -72,6 +88,7 @@ namespace mgi
     class OCLDeferredAPI
     {
         OCLSetup init;
+        std::vector<size_t> alignmentsPerDevice; // sub-buffer origin alignment in bytes, indexed like init.devicesUsed
         KernelLoader loader;
         std::vector<cl::Program> programs;
         ProtectedMap<std::unordered_map<Memory, MemoryType>> typesCreated;
@@ -80,11 +97,21 @@ namespace mgi
 
         friend class KernelLoader;
 
-        cl_command_queue selectQueue()
+        size_t selectDevice()
         {
             // TODO make this device selection MPI dependent
             int rank = MyMpi::rank(MPI_COMM_WORLD);
-            return init.queues[rank % init.queues.size()].back().get();
+            return (size_t)rank % init.queues.size();
+        }
+
+        cl_command_queue selectQueue(size_t deviceID)
+        {
+            return init.queues[deviceID].back().get();
+        }
+
+        cl_command_queue selectQueue()
+        {
+            return selectQueue(selectDevice());
         }
 
         static void clearGlobalReadLock(std::vector<void *> &ptr, void *queuePtr)
@@ -145,7 +172,12 @@ namespace mgi
         }
 
     public:
-        OCLDeferredAPI(OCLSetup &&init) : init(std::move(init)) {}
+        OCLDeferredAPI(OCLSetup &&init) : init(std::move(init))
+        {
+            alignmentsPerDevice.reserve(this->init.devicesUsed.size());
+            for (const auto &device : this->init.devicesUsed)
+                alignmentsPerDevice.push_back(subBufferAlignment(device));
+        }
 
         Kernel loadKernel(const std::string &file, const KernelCache &cache = {})
         {
@@ -155,14 +187,24 @@ namespace mgi
 
         std::vector<Memory> allocate(span<const AllocationInfo> infos, const AllocationStrategy &strategy = {})
         {
-            // OpenCL needs no more than the requested size of a buffer.
+            const size_t deviceID = selectDevice();
+            const size_t alignment = alignmentsPerDevice[deviceID];
+            // Sub-buffer origins must be aligned; the size itself needs no padding.
             std::vector<MemoryRequirements> requirements(infos.size());
-            std::transform(infos.begin(), infos.end(), requirements.begin(), [](const AllocationInfo &info)
-                           { return MemoryRequirements{info.size, 1}; });
+            std::transform(infos.begin(), infos.end(), requirements.begin(), [alignment](const AllocationInfo &info)
+                           { return MemoryRequirements{info.size, alignment}; });
             const auto slabsToAllocate = strategy.slabs(infos, requirements);
             std::vector<cl_mem> subBuffers;
             {
                 std::vector<cl_mem> slabs;
+                bool success = false;
+                // On failure everything created so far is released. Sub-buffers keep their parent alive.
+                mgi::OnExit allocationCleanup([&]()
+                                              {
+                    if (success) return;
+                    for (auto slab : slabs) clReleaseMemObject(slab);
+                    for (auto buffer : subBuffers) if (buffer) clReleaseMemObject(buffer);
+                    subBuffers.clear(); });
                 slabs.reserve(slabsToAllocate.size());
                 for (auto &slab : slabsToAllocate)
                 {
@@ -180,20 +222,36 @@ namespace mgi
                     {
                         const auto &info = infos[i];
                         const auto &region = regions[i];
-                        cl_mem_flags flags = toOCLMemoryType(info.type);
+                        if (region.index >= slabs.size() ||
+                            region.offset % alignment != 0 ||
+                            region.size != info.size ||
+                            region.offset + region.size > slabsToAllocate[region.index].size ||
+                            slabsToAllocate[region.index].type != info.type)
+                        {
+                            LOG(V0_CRIT, "Invalid sub-buffer region %zu: offset %zu (alignment %zu), size %zu (requested %zu), slab %zu\n",
+                                i, region.offset, alignment, region.size, info.size, region.index);
+                            assert(false);
+                            return {};
+                        }
+                        cl_mem_flags flags = toOCLSubBufferFlags(info.type);
                         cl_buffer_region buff_region{region.offset, region.size};
                         cl_int error = 0;
                         cl_mem subbuffer = clCreateSubBuffer(slabs[region.index], flags, CL_BUFFER_CREATE_TYPE_REGION, &buff_region, &error);
                         MGI_ERROR_CHECK(error, "Subbuffer creation failed with type %u", return {}, (uint32_t)info.type)
+                        subBuffers[i] = subbuffer;
                     }
+                    // The sub-buffers hold a reference to their slab, the slab handles are no longer needed.
+                    for (auto slab : slabs)
+                        clReleaseMemObject(slab);
                 }
                 else
                 {
                     subBuffers = std::move(slabs);
                 }
+                success = true;
             }
 
-            cl_command_queue queue = selectQueue();
+            cl_command_queue queue = selectQueue(deviceID);
             std::vector<cl_event> events;
             mgi::OnExit raiiEventsHandle([&]()
                                          { for(auto event : events) clReleaseEvent(event); });
@@ -401,7 +459,6 @@ namespace mgi
         std::vector<Task> queueTasks(span<const TaskInfo> tasks, const TaskStrategy &strategy = {})
         {
             const auto queue = selectQueue();
-            cl_int error{};
             std::vector<Task> returnTasks(tasks.size());
             uint32_t index{};
             std::vector<cl_event> dependencyNext;

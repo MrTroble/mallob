@@ -136,6 +136,115 @@ void testFreeObj(DeferredAPI &deferred, Task sampleTask)
     MGI_DB_CHECK(clReleaseEvent(event), "Could not release the event!");
     LOG(V2_INFO, "freeObj finished!\n");
 }
+
+// Stub strategy: one slab per memory type, every allocation of that type becomes a sub-buffer
+// whose origin is rounded up to the alignment the backend requires.
+struct PackedAllocationStrategy : public AllocationStrategy
+{
+    // regions() and slabs() are const, so the observed values are recorded in mutable members.
+    mutable size_t lastAlignment = 0;
+    mutable std::vector<AllocationRegions> lastRegions;
+
+    struct Layout
+    {
+        std::vector<AllocationSlab> slabs;
+        std::vector<AllocationRegions> regions;
+    };
+
+    static Layout layout(span<const AllocationInfo> infos, span<const MemoryRequirements> requirements)
+    {
+        assert(infos.size() == requirements.size());
+        Layout result;
+        for (size_t i = 0; i < infos.size(); i++)
+        {
+            size_t slabIndex = 0;
+            while (slabIndex < result.slabs.size() && result.slabs[slabIndex].type != infos[i].type)
+                slabIndex++;
+            if (slabIndex == result.slabs.size())
+                result.slabs.push_back(AllocationSlab{0, infos[i].type});
+            auto &slab = result.slabs[slabIndex];
+            const size_t alignment = std::max<size_t>(1, requirements[i].alignment);
+            const size_t offset = (slab.size + alignment - 1) / alignment * alignment;
+            result.regions.push_back(AllocationRegions{offset, requirements[i].size, slabIndex});
+            slab.size = offset + requirements[i].size;
+        }
+        return result;
+    }
+
+    std::vector<AllocationSlab> slabs(span<const AllocationInfo> infos, span<const MemoryRequirements> requirements) const override
+    {
+        return layout(infos, requirements).slabs;
+    }
+
+    bool needsSubBuffers(span<const AllocationInfo>) const override { return true; }
+
+    std::vector<AllocationRegions> regions(span<const AllocationInfo> infos, span<const MemoryRequirements> requirements) const override
+    {
+        lastAlignment = requirements.empty() ? 0 : requirements[0].alignment;
+        lastRegions = layout(infos, requirements).regions;
+        return lastRegions;
+    }
+};
+
+void testAllocationStrategy(DeferredAPI &deferred)
+{
+    LOG(V2_INFO, "Start AllocationStrategy Testing!\n");
+    const char first[] = "FirstSubBuffer";                      // Odd sizes force padding between the sub-buffers
+    const char second[] = "SecondSubBufferWithMoreData";
+    const char local[] = "DeviceLocalSubBuffer";
+    const std::vector<AllocationInfo> infos = {
+        {{}, MemoryType::Global, sizeof(first), first, sizeof(first)},
+        {{}, MemoryType::Global, sizeof(second), second, sizeof(second)},
+        {{}, MemoryType::DeviceLocal, sizeof(local), local, sizeof(local)},
+        {{}, MemoryType::Global, 33},
+    };
+
+    PackedAllocationStrategy strategy;
+    const auto memories = deferred.allocate(infos, strategy);
+    assert(memories.size() == infos.size());
+    for (size_t i = 0; i < memories.size(); i++)
+    {
+        assert(memories[i]);
+        for (size_t j = 0; j < i; j++)
+            assert(memories[i].internal != memories[j].internal);
+    }
+
+    // The backend handed the strategy an alignment and the regions respect it.
+    const auto &regions = strategy.lastRegions;
+    assert(strategy.lastAlignment >= 1);
+    assert(regions.size() == infos.size());
+    for (const auto &region : regions)
+        assert(region.offset % strategy.lastAlignment == 0);
+    // The three Global allocations share one slab and do not overlap, the DeviceLocal one has its own.
+    assert(regions[0].index == regions[1].index && regions[1].index == regions[3].index);
+    assert(regions[2].index != regions[0].index);
+    assert(regions[1].offset >= regions[0].offset + infos[0].size);
+    assert(regions[3].offset >= regions[1].offset + infos[1].size);
+    LOG(V2_INFO, "Sub-buffer alignment: %zu, offsets: %zu, %zu, %zu\n", strategy.lastAlignment,
+        regions[0].offset, regions[1].offset, regions[3].offset);
+
+    const auto expectContent = [&](Memory memory, const void *expected, size_t size)
+    {
+        const std::array reads = {ReadInfo{size}};
+        const auto readData = deferred.readMemory(memory, reads);
+        assert(std::memcmp(readData.ptr[0], expected, size) == 0);
+    };
+    expectContent(memories[0], first, sizeof(first));
+    expectContent(memories[1], second, sizeof(second));
+    expectContent(memories[2], local, sizeof(local));
+
+    // Writing a sub-buffer must not touch its neighbours in the same slab.
+    std::vector<uint8_t> pattern(infos[3].size, 0xAB);
+    const std::array updates = {BufferUpdateInfo{pattern.data(), pattern.size(), 0}};
+    deferred.writeMemory(memories[3], updates);
+    expectContent(memories[3], pattern.data(), pattern.size());
+    expectContent(memories[0], first, sizeof(first));
+    expectContent(memories[1], second, sizeof(second));
+
+    for (const auto memory : memories)
+        deferred.freeObj(memory);
+    LOG(V2_INFO, "AllocationStrategy finished!\n");
+}
 #endif
 
 void testRoutine()
@@ -236,6 +345,7 @@ void testRoutine()
 
 #ifdef MGI_API_OCL_HOST
     testFreeObj(deferred, tasksOut[0]);
+    testAllocationStrategy(deferred);
 #endif
 
     LOG(V2_INFO, "GPU Clause Interface test\n");
