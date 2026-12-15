@@ -361,6 +361,7 @@ namespace mgi
                 {
                     cl_int error{};
                     const auto size = info.size == SIZE_MAX ? entry.memSize - info.offset : info.size;
+                    assert(info.offset + size <= entry.memSize);
                     const auto ptr = clEnqueueMapBuffer(queue, (cl_mem)memory.internal, false, CL_MAP_READ, info.offset, size,
                                                         0, nullptr, events.data() + index++, &error);
                     MGI_ERROR_CHECK(error, "Could not map global at offset %u with size %u",
@@ -377,10 +378,12 @@ namespace mgi
                 static constexpr size_t ALIGNMENT = 64; // TODO Revisit
                 for (size_t i = 0; i < reads.size(); i++)
                 {
-                    auto oldSize = reads[i].size;
+                    const auto &info = reads[i];
+                    auto oldSize = info.size;
                     if(oldSize == SIZE_MAX) {
-                        oldSize = entry.memSize - reads[i].offset;
+                        oldSize = entry.memSize - info.offset;
                     }
+                    assert(info.offset + oldSize <= entry.memSize);
                     // Alignment
                     oldSize += ALIGNMENT - (oldSize % ALIGNMENT);
                     beginOffset[i] = slabAllocated;
@@ -530,9 +533,10 @@ namespace mgi
                 }
                 // Must be nullptr ... to bad that the api is shit!
                 cl_event *dependencyChain = dependencyNext.empty() ? nullptr : dependencyNext.data();
-                MGI_DB_CHECK(clEnqueueNDRangeKernel(queue, mainKernel.kernel, 3, nullptr, task.range, task.groupSizes, dependencyNext.size(),
-                                                    dependencyChain, (cl_event *)(returnTasks.data() + index)),
-                             "Could not enqueue kernel %s", task.function.c_str());
+                // On failure this task and every task after it keep an invalid handle (Task{}), the earlier ones are valid.
+                MGI_ERROR_CHECK(clEnqueueNDRangeKernel(queue, mainKernel.kernel, 3, nullptr, task.range, task.groupSizes, dependencyNext.size(),
+                                                       dependencyChain, (cl_event *)(returnTasks.data() + index)),
+                                "Could not enqueue kernel %s", { returnTasks[index] = Task{}; return returnTasks; }, task.function.c_str());
                 index++;
             }
             return returnTasks;
@@ -558,8 +562,9 @@ namespace mgi
             cl_int index = 0;
             for (const auto t : tasks)
             {
-                const auto error = clGetEventInfo((cl_event)t.internal, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(value), &value, nullptr);
-                MGI_DB_CHECK(error, "Could not get event info!");
+                // CL_COMPLETE is 0, so a failed query must not fall through to toTaskStatus(value).
+                MGI_ERROR_CHECK(clGetEventInfo((cl_event)t.internal, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(value), &value, nullptr),
+                                "Could not get event info!", { status[index++] = TaskStatus::Error; continue; });
                 status[index++] = toTaskStatus(value);
             }
             return status;
@@ -578,9 +583,9 @@ namespace mgi
                 MGI_DB_CHECK(clEnqueueCopyBuffer(queue, (cl_mem)source.internal, (cl_mem)destination.internal, info.srcOffset, info.destOffset, info.size, 0, nullptr, &events[index++]),
                              "Could not enqueue copy buffer!");
             }
-            cl_event userEvent;
-            const auto error = clEnqueueMarkerWithWaitList(queue, events.size(), events.data(), &userEvent);
-            MGI_DB_CHECK(error, "Could not create user event!");
+            cl_event userEvent = nullptr;
+            MGI_ERROR_CHECK(clEnqueueMarkerWithWaitList(queue, events.size(), events.data(), &userEvent),
+                            "Could not create user event!", return Task{});
             return Task{(size_t)userEvent};
         }
 
