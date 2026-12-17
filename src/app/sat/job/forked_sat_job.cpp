@@ -529,3 +529,5 @@ ForkedSatJob::~ForkedSatJob() {
 
     LOG(V5_DEBG, "%s : destructed FSJ\n", toStr());
 }
+
+volatile int gdb_attached = 0;

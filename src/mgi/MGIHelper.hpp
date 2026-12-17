@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DeferredAPI.hpp"
+#ifdef MGI_USE_GPU
 #include <mgi_kernel/MGIShared.hpp>
 
 inline void printDebugOutput(mgi::DeferredAPI &_mgi_api, mgi::Kernel resolutionKernel, mgi::Memory mgiInfo)
@@ -16,3 +17,4 @@ inline void printDebugOutput(mgi::DeferredAPI &_mgi_api, mgi::Kernel resolutionK
     taskInfo.descriptor.memory.push_back(mgiInfo);
     _mgi_api.queueWaitTasks(from(taskInfo));
 }
+#endif

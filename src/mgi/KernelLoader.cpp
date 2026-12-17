@@ -12,8 +12,6 @@
 #include <SPIRV-Reflect/spirv_reflect.h>
 #endif
 
-volatile int gdb_attached = 0;
-
 namespace mgi
 {
 
