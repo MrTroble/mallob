@@ -93,13 +93,17 @@ gpap_status MgiGpu::open(mgi::DeferredAPI &api, size_t memBytes, std::unique_ptr
         gpap::set_error("MGI cannot allocate the bounce buffer");
         return GPAP_ERR_MEMORY;
     }
-    out->reset(new MgiGpu(api, memBytes, kernel, memories[0], memories[1]));
+    int64_t deviceMaxBuffer = kMaxBufferBytes;
+#ifdef MGI_API_OCL_HOST
+    if (const size_t device = api.maxAllocationSize(); device > 0) deviceMaxBuffer = (int64_t)device;
+#endif
+    out->reset(new MgiGpu(api, memBytes, deviceMaxBuffer, kernel, memories[0], memories[1]));
     return GPAP_OK;
 }
 
-MgiGpu::MgiGpu(mgi::DeferredAPI &api, size_t memBytes, mgi::Kernel kernel, mgi::Memory bounce,
-               mgi::Memory nullBuffer)
-    : api_(api), memBytes_(memBytes), kernel_(kernel), bounce_(bounce), null_(nullBuffer),
+MgiGpu::MgiGpu(mgi::DeferredAPI &api, size_t memBytes, int64_t deviceMaxBuffer, mgi::Kernel kernel,
+               mgi::Memory bounce, mgi::Memory nullBuffer)
+    : api_(api), memBytes_(memBytes), deviceMaxBuffer_(deviceMaxBuffer), kernel_(kernel), bounce_(bounce), null_(nullBuffer),
       held_((int64_t)kBounceBytes + 16), onDevice_((int64_t)kBounceBytes + 16) {}
 
 MgiGpu::~MgiGpu() {
@@ -125,9 +129,8 @@ gpap_status MgiGpu::memory(gpap::GpuMemory *out) {
 }
 
 int64_t MgiGpu::maxBufferBytes() const {
-    // MGI aborts on a failed allocation, so stay inside what an OpenCL GPU allows in one buffer:
-    // OpenCL guarantees a quarter of the device's memory, so 1 GiB on any GPU with 4 GiB or more.
-    return std::min((int64_t)memBytes_, kMaxBufferBytes);
+    // MGI aborts on a failed allocation, so stay inside what the devices allow in one buffer.
+    return std::min((int64_t)memBytes_, deviceMaxBuffer_);
 }
 
 gpap_status MgiGpu::alloc(size_t bytes, gpap::GpuMem *out) {

@@ -140,8 +140,6 @@ static void testMgiGpuBasics(mgi::DeferredAPI &api) {
     const size_t kMem = size_t(1) << 30;
     std::unique_ptr<MgiGpu> missing;
     CHECK(MgiGpu::open(api, kMem, &missing, "gpap_kernel/no_such_file.cl") == GPAP_ERR_KERNEL && !missing);
-    std::unique_ptr<MgiGpu> big;
-    CHECK(MgiGpu::open(api, size_t(4) << 30, &big) == GPAP_OK && big->maxBufferBytes() == (int64_t(1) << 30));
     std::unique_ptr<MgiGpu> g;
     CHECK(MgiGpu::open(api, kMem, &g) == GPAP_OK && g);
     CHECK(std::string(g->backend()) == "mgi" && std::string(g->device_name()) == "MGI");
@@ -149,7 +147,8 @@ static void testMgiGpuBasics(mgi::DeferredAPI &api) {
     gpap::GpuMemory m;
     const int64_t own = (int64_t)MgiGpu::kBounceBytes + 16;
     CHECK(g->memory(&m) == GPAP_OK && m.source == gpap::GpuMemory::GRANT && m.total == (int64_t)kMem);
-    CHECK(m.free == (int64_t)kMem - own && m.max_buffer == (int64_t)kMem && m.max_pieces == 1);
+    CHECK(m.free == (int64_t)kMem - own && m.max_pieces == 1);
+    CHECK(m.max_buffer == std::min<int64_t>(kMem, api.maxAllocationSize()));
     CHECK(g->resident_warps() == 0 && g->stated_clock_hz() == 0.0);
     CHECK(!g->has_kernel("clock") && !g->has_kernel("queue_stop.s16.w1") && g->has_kernel("queue.s16.w1"));
     CHECK(g->has_kernel("fill_i8") && g->has_kernel("fixpoint.s16.w1") && !g->has_kernel("no_such_kernel"));
@@ -252,6 +251,30 @@ static void testMgiGpuBudgetIsHard(mgi::DeferredAPI &api) {
     CHECK(g->alloc(room, &b) == GPAP_OK && b != 0);
     g->free(b);
     LOG(V2_INFO, "testMgiGpuBudgetIsHard: ok\n");
+}
+
+// The largest buffer the plug takes is the devices' own limit, as MGI reports it (OpenCL's largest
+// allocation on every device of MGI's context), within the budget: not a fixed 1 GiB. A buffer past
+// 1 GiB is usable to its end where the device allows one.
+static void testMgiGpuTakesTheDevicesLargestBuffer(mgi::DeferredAPI &api) {
+    using gpap::buf; using gpap::i32; using gpap::i64; using gpap::GpuMem;
+    const int64_t device = (int64_t) api.maxAllocationSize();
+    CHECK(device >= (int64_t(128) << 20));   // OpenCL's floor
+    std::unique_ptr<MgiGpu> g, small;
+    CHECK(MgiGpu::open(api, size_t(64) << 30, &g) == GPAP_OK && g->maxBufferBytes() == device);
+    const size_t budget = size_t(64) << 20;
+    CHECK(MgiGpu::open(api, budget, &small) == GPAP_OK && small->maxBufferBytes() == (int64_t) budget);
+    const size_t n = size_t(5) << 28;   // 1.25 GiB
+    if (device >= (int64_t) n) {
+        GpuMem big = 0;
+        CHECK(g->alloc(n, &big) == GPAP_OK);
+        CHECK(g->run("fill_i8", (int64_t) n, 1, {buf(big), i32(7), i64((int64_t) n)}) == GPAP_OK);
+        CHECK(down(*g, big, n - 16, 16) == std::vector<int8_t>(16, 7));
+        g->free(big);
+    } else {
+        LOG(V2_INFO, "testMgiGpuTakesTheDevicesLargestBuffer: the device takes no 1.25 GiB buffer\n");
+    }
+    LOG(V2_INFO, "testMgiGpuTakesTheDevicesLargestBuffer: ok\n");
 }
 
 // What the plug moves and launches, for the rounds' logs: host bytes each way, device-to-device
@@ -462,8 +485,8 @@ static void compareSpeed(mgi::DeferredAPI &api, const std::string &dir) {
         CHECK(MgiGpu::open(api, size_t(4) << 30, &g) == GPAP_OK);
         CHECK(gpap::engine_create_on(f, nullptr, std::move(g), &viaMgi) == GPAP_OK);
         const double createMgi = since(t);
-        // One batch for both, from GPAP's memory model at 512 MiB: every buffer stays under the
-        // MGI plug's 1 GiB limit, and both plugs run the same launches.
+        // One batch for both, from GPAP's memory model at 512 MiB: every buffer stays within the
+        // MGI plug's limits, and both plugs run the same launches.
         const int32_t batch = gpap_compute_k_safe(gpap_engine_num_long(own), gpap_engine_num_vars(own),
                                                   int64_t(512) << 20, 65536);
 
@@ -925,6 +948,8 @@ int main(int argc, char *argv[]) {
     testMgiMatchesOwnPlug(api, dir + "/incremental/roverg10-1.cnf", 2, GPAP_MODE_WAVE);
     testMgiMatchesOwnPlug(api, dir + "/incremental/roverg10-2.cnf", 1, GPAP_MODE_WAVE);
 
+    // Last: it takes 1.25 GiB on the device, more than all the tests above together.
+    testMgiGpuTakesTheDevicesLargestBuffer(api);
     LOG(V2_INFO, "test_gpap_mgi: all tests passed\n");
     if (compare) compareSpeed(api, dir);
     MPI_Finalize();

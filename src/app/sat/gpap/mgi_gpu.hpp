@@ -35,6 +35,8 @@
 class MgiGpu final : public gpap::Gpu {
 public:
     static constexpr size_t kBounceBytes = size_t(8) << 20;
+    // The largest buffer when MGI cannot tell the devices' own limit: what OpenCL guarantees (a quarter
+    // of the memory) on any GPU with 4 GiB or more.
     static constexpr int64_t kMaxBufferBytes = int64_t(1) << 30;
 
     // Loads `kernelFile` (a path relative to MALLOB_SUBPROC_DISPATCH_PATH) and allocates the bounce
@@ -49,7 +51,8 @@ public:
     const char *device_name() const override { return "MGI"; }
     gpap_status make_current() override { return GPAP_OK; }
     gpap_status memory(gpap::GpuMemory *out) override;
-    // The largest buffer alloc() takes: the budget, and at most kMaxBufferBytes.
+    // The largest buffer alloc() takes: the budget, and at most the largest buffer every device of MGI's
+    // context holds (MGI aborts the process on a failed allocation), or kMaxBufferBytes if MGI cannot tell.
     int64_t maxBufferBytes() const;
     // A plug for one engine on this plug's device, buffers and kernels. gpap::engine_create_on
     // owns the plug it is given, so a host that creates engines one after another passes this one
@@ -92,7 +95,7 @@ private:
         size_t allocated;  // its size class: what MGI allocated
     };
 
-    MgiGpu(mgi::DeferredAPI &api, size_t memBytes, mgi::Kernel kernel, mgi::Memory bounce,
+    MgiGpu(mgi::DeferredAPI &api, size_t memBytes, int64_t deviceMaxBuffer, mgi::Kernel kernel, mgi::Memory bounce,
            mgi::Memory nullBuffer);
 
     // Waits for the last launch, then frees the offset views of finished launches. GPAP_ERR_CUDA if
@@ -106,6 +109,7 @@ private:
 
     mgi::DeferredAPI &api_;
     const size_t memBytes_;
+    const int64_t deviceMaxBuffer_;   // the devices' largest buffer, or kMaxBufferBytes
     const mgi::Kernel kernel_;
     const mgi::Memory bounce_;   // Global (host-visible), kBounceBytes
     const mgi::Memory null_;     // 16 bytes: what a kernel gets for a "no buffer" argument
