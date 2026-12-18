@@ -30,7 +30,7 @@ public:
                 _api = &_make();
                 return;
             }
-            #ifdef MGI_USE_GPU
+            #ifdef MALLOB_USE_GPU
             _owned.reset(new mgi::DeferredAPI(mgi::initMGI()));
             #endif
             _api = _owned.get();
