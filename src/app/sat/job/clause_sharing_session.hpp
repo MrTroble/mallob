@@ -20,7 +20,9 @@
 #include "inplace_sharing_aggregation.hpp"
 #include <cstdint>
 
+class InterfaceTestSharingSession;
 class ClauseSharingSession {
+    friend InterfaceTestSharingSession; // test_gpap_mgi.cpp: one merge
 
 private:
     const Parameters& _params;
@@ -302,6 +304,8 @@ private:
         float time = Timer::elapsedSeconds();
         const int maxEffectiveClsLen = _params.strictClauseLengthLimit()+ClauseMetadata::numInts();
         const int maxFreeEffectiveClsLen = _params.freeClauseLengthLimit()+ClauseMetadata::numInts();
+        // The GPU's clauses must outlive the merge: the merger reads them in place.
+        std::vector<int> gpuClauses;
         initMergeClauseStore();
         if (_priority_based_buffer_merging /*initialized by initMergeClauseStore()!*/) {
             auto merger = BufferMerger(_merge_store.get(), buflim, maxEffectiveClsLen, maxFreeEffectiveClsLen, false);
@@ -309,7 +313,7 @@ private:
                 merger.add(_merge_store->getBufferReader(elem.data(), elem.size()));
             }
             if (_has_gpu_source) {
-                auto gpuClauses = _gpu_clause_source->retrieveClauseBufferToShare(buflim);
+                gpuClauses = _gpu_clause_source->retrieveClauseBufferToShare(buflim);
                 merger.add(_merge_store->getBufferReader(gpuClauses.data(), gpuClauses.size()));
             }
             merged = merger.mergePriorityBased(_params, _excess_clauses_from_merge, _rng);
@@ -319,7 +323,7 @@ private:
                 merger.add(_merge_store->getBufferReader(elem.data(), elem.size()));
             }
             if (_has_gpu_source) {
-                auto gpuClauses = _gpu_clause_source->retrieveClauseBufferToShare(buflim);
+                gpuClauses = _gpu_clause_source->retrieveClauseBufferToShare(buflim);
                 merger.add(_merge_store->getBufferReader(gpuClauses.data(), gpuClauses.size()));
             }
             merged = merger.mergePreservingExcessWithRandomTieBreaking(_excess_clauses_from_merge, _rng);

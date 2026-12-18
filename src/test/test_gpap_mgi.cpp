@@ -7,9 +7,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <list>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -21,7 +23,10 @@
 
 #include "app/sat/data/formula_compressor.hpp"
 #include "app/sat/gpap/mgi_gpu.hpp"
+#include "app/sat/job/clause_sharing_actor.hpp"
+#include "app/sat/job/clause_sharing_session.hpp"
 #include "app/sat/job/gpu_clause_interface.hpp"
+#include "app/sat/job/inplace_sharing_aggregation.hpp"
 #include "app/sat/sharing/buffer/buffer_builder.hpp"
 #include "app/sat/sharing/buffer/buffer_reader.hpp"
 #include "mgi/DeferredAPI.hpp"
@@ -30,6 +35,10 @@
 #include "util/random.hpp"
 #include "util/sys/process.hpp"
 #include "util/sys/timer.hpp"
+
+// jemalloc (mallob's allocator) fills freed memory with junk in this binary, so a test that reads a
+// buffer after its free sees the junk.
+extern "C" const char *malloc_conf = "junk:true";
 
 // abort with a message on failure: plain assert may be compiled out by NDEBUG
 #define CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "CHECK failed %s:%d: %s (gpap: %s)\n", \
@@ -469,12 +478,51 @@ public:
 };
 
 // GpuClauseInterface's friend (gpu_clause_interface.hpp): what its pre-buffer would hand the GPU,
-// one round, and its GPAP.
+// one round, its GPAP, and its post-buffer.
 class InterfaceTestGpuClause {
 public:
     static std::vector<int> selection(GpuClauseInterface &g, int maxLits) { return g._pre_buffer.getSelection(maxLits); }
     static void round(GpuClauseInterface &g) { g.prepareGpuCall(); }
     static AlgoGPAP &gpap(GpuClauseInterface &g) { return g._gpap; }
+    static StaticClauseStore<true> &postBuffer(GpuClauseInterface &g) { return g._post_buffer; }
+};
+
+// ClauseSharingSession's friend (clause_sharing_session.hpp): one merge of the job tree's buffers.
+class InterfaceTestSharingSession {
+public:
+    static std::vector<int> merge(ClauseSharingSession &s, std::list<std::vector<int>> &elems) {
+        return s.mergeClauseBuffersDuringAggregation(elems);
+    }
+};
+
+// A job that takes part in sharing with nothing of its own.
+class QuietActor : public ClauseSharingActor {
+public:
+    explicit QuietActor(const Parameters &p) : ClauseSharingActor(p), _p(p) {}
+    int getActorJobId() const override { return 1; }
+    int getActorContextId() const override { return 0; }
+    int getClausesRevision() const override { return 0; }
+    const char *getLabel() override { return "#1"; }
+    int getNbSharingParticipants() const override { return 1; }
+    int getExportVolumeMultiplier() const override { return 1; }
+    void prepareSharing() override {}
+    bool hasPreparedSharing() override { return true; }
+    std::vector<int> getPreparedClauses(Checksum &, int &, int &, int &) override { return {}; }
+    void filterSharing(int, std::vector<int> &&) override {}
+    bool hasFilteredSharing(int) override { return false; }
+    std::vector<int> getLocalFilter(int) override { return {}; }
+    void applyFilter(int, std::vector<int> &&) override {}
+    void digestSharingWithoutFilter(int, std::vector<int> &&, bool) override {}
+    void returnClauses(std::vector<int> &&) override {}
+    void digestHistoricClauses(int, int, std::vector<int> &&) override {}
+    int getLastAdmittedNumLits() override { return 0; }
+    long long getBestFoundObjectiveCost() override { return LLONG_MAX; }
+    void setClauseBufferRevision(int) override {}
+    void updateBestFoundSolutionCost(long long) override {}
+    Parameters getClauseStoreParams() const override { return _p; }
+
+private:
+    const Parameters &_p;
 };
 
 // Zero-terminated clauses as a sorted list of clauses, each sorted.
@@ -715,6 +763,42 @@ static void testSharedClausesReachPreBuffer(mgi::DeferredAPI &api) {
     LOG(V2_INFO, "testSharedClausesReachPreBuffer: ok\n");
 }
 
+// Sharing's merge reads the GPU's clauses in place, so they must outlive it (freed memory holds junk in
+// this binary). Both of sharing's merges: the default and the priority-based one (-pbbm).
+static void testSharingMergesGpuClauses(mgi::DeferredAPI &api, bool priorityBased) {
+    using Clauses = std::vector<std::vector<int>>;
+    Parameters params = gpapParams(true);
+    params.priorityBasedBufferMerging.set(priorityBased);
+    GpuClauseInterface g(api, params, false);
+    // Clauses from the GPU, of three lengths, as its result thread adds them.
+    Clauses fromGpu = {{-6}, {-1}, {7}, {2, -3}, {4, 5}, {-9, 8, 10}};
+    for (std::vector<int> &c : fromGpu)
+        CHECK(InterfaceTestGpuClause::postBuffer(g).addClause(Mallob::Clause(c.data(), (int)c.size(), std::min((int)c.size(), 2))));
+    QuietActor actor(params);
+    JobTreeSnapshot root{};             // the root, without children
+    root.leftChildNodeRank = root.rightChildNodeRank = root.parentNodeRank = -1;
+    // Never destroyed: its destructor sends to the job tree's parent, and there is no job tree here.
+    auto *session = new ClauseSharingSession(params, &actor, root, nullptr, 0, 1.0f);
+    session->setGpuClauseSource(&g);
+    std::list<std::vector<int>> elems;
+    elems.push_back(InplaceClauseAggregation::neutralElem());   // the job tree's: no clauses
+    std::vector<int> merged = InterfaceTestSharingSession::merge(*session, elems);
+    InplaceClauseAggregation(merged).stripToRawBuffer();
+    StaticClauseStore<false> store(params, false, 256, true, INT32_MAX);
+    BufferReader reader = store.getBufferReader(merged.data(), merged.size());
+    Clauses shared;
+    for (Mallob::Clause c = reader.getNextIncomingClause(); c.begin; c = reader.getNextIncomingClause()) {
+        const int *lits = c.begin;
+        shared.emplace_back(lits, lits + c.size);
+        std::sort(shared.back().begin(), shared.back().end());
+    }
+    for (std::vector<int> &c : fromGpu) std::sort(c.begin(), c.end());
+    std::sort(shared.begin(), shared.end());
+    std::sort(fromGpu.begin(), fromGpu.end());
+    CHECK(shared == fromGpu);
+    LOG(V2_INFO, "testSharingMergesGpuClauses(%s): ok\n", priorityBased ? "priority-based" : "default");
+}
+
 // Jobs of one process (the preprocessing actors of -mono-app=SATWITHPRE) build their engines at the
 // same time, each on its own MGI API: every build succeeds.
 static void testGpapBuildsConcurrently() {
@@ -783,6 +867,8 @@ int main(int argc, char *argv[]) {
     testInterfaceInUseOnlyWithGpap(api);
     testGpapBuildsEngineOnce(api);
     testSharedClausesReachPreBuffer(api);
+    testSharingMergesGpuClauses(api, false);
+    testSharingMergesGpuClauses(api, true);
     testGpapFailsOnce(api);
     testGpapBuildsConcurrently();
     testGpapStopBeforeBuild(api);
