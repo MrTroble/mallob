@@ -24,6 +24,7 @@
 
 #include "app/sat/data/formula_compressor.hpp"
 #include "app/sat/gpap/mgi_gpu.hpp"
+#include "app/sat/gpap/publisher.hpp"
 #include "app/sat/gpap/round_input.hpp"
 #include "app/sat/job/clause_sharing_actor.hpp"
 #include "app/sat/job/clause_sharing_session.hpp"
@@ -675,14 +676,16 @@ private:
     AlgoGPAP *_algo;
 };
 
-// GpuClauseInterface's friend (gpu_clause_interface.hpp): the GPU's input, one round, its GPAP, and its
-// post-buffer.
+// GpuClauseInterface's friend (gpu_clause_interface.hpp): the GPU's input, one round, its GPAP, its
+// post-buffer, and its way into it.
 class InterfaceTestGpuClause {
 public:
     static GpapRoundInput &input(GpuClauseInterface &g) { return g._round_input; }
     static void round(GpuClauseInterface &g) { g.prepareGpuCall(); }
     static AlgoGPAP &gpap(GpuClauseInterface &g) { return g._gpap; }
     static StaticClauseStore<true> &postBuffer(GpuClauseInterface &g) { return g._post_buffer; }
+    static void publish(GpuClauseInterface &g, std::vector<int> found) { g.publish(std::move(found)); }
+    static GpapPublisher &publisher(GpuClauseInterface &g) { return g._publisher; }
 };
 
 // ClauseSharingSession's friend (clause_sharing_session.hpp): one merge of the job tree's buffers.
@@ -817,6 +820,77 @@ static void testRoundInputLosesNothingUnderConcurrentUse() {
     CHECK(c.clausesIn == n && c.clausesTaken == (int64_t)(seen.size() / 2) && c.clausesTaken + c.clausesDropped == n);
     LOG(V2_INFO, "testRoundInputLosesNothingUnderConcurrentUse: ok (%lld taken, %lld dropped)\n",
         (long long)c.clausesTaken, (long long)c.clausesDropped);
+}
+
+// The way out to sharing: a clause the store refuses waits and is offered again, first, after sharing's
+// next export; every clause gets in once, in order.
+static void testPublisherOffersRefusedClausesAgain() {
+    GpapPublisher pub(1000);
+    std::vector<std::vector<int>> store;
+    std::vector<std::vector<int>> refusedOnce;
+    const auto refuseFirstOffer = [&](int *lits, int len) {
+        std::vector<int> c(lits, lits + len);
+        if (std::find(refusedOnce.begin(), refusedOnce.end(), c) == refusedOnce.end()) {
+            refusedOnce.push_back(c);
+            return false;
+        }
+        store.push_back(c);
+        return true;
+    };
+    pub.publish({1, 2, 0, -3, 0}, 0, refuseFirstOffer);
+    CHECK(store.empty() && pub.refusals() == 2 && pub.waitingInts() == 5);
+    pub.publish({4, 0}, 1, refuseFirstOffer);
+    CHECK(store == (std::vector<std::vector<int>>{{1, 2}, {-3}}) && pub.waitingInts() == 2);
+    pub.publish({}, 2, refuseFirstOffer);
+    CHECK(store == (std::vector<std::vector<int>>{{1, 2}, {-3}, {4}}) && pub.waitingInts() == 0);
+    CHECK(pub.accepted() == 3 && pub.refusals() == 3 && pub.dropped() == 0);
+    LOG(V2_INFO, "testPublisherOffersRefusedClausesAgain: ok\n");
+}
+
+// Past its cap the clauses waiting to be offered again are dropped, the oldest first, and counted.
+static void testPublisherDropsTheOldestPastItsCap() {
+    GpapPublisher pub(4);
+    const auto refuse = [](int *, int) { return false; };
+    pub.publish({1, 2, 0, 3, 0, 4, 5, 0}, 0, refuse);   // 8 ints wait: (1 2) goes, 5 wait; (3) goes, 3 wait
+    CHECK(pub.dropped() == 2 && pub.waitingInts() == 3);
+    std::vector<int> left;
+    pub.publish({}, 1, [&](int *lits, int len) { left.insert(left.end(), lits, lits + len); left.push_back(0); return true; });
+    CHECK(left == (std::vector<int>{4, 5, 0}) && pub.accepted() == 1);
+    LOG(V2_INFO, "testPublisherDropsTheOldestPastItsCap: ok\n");
+}
+
+// A full store has room again only after sharing exports from it: what waits is not offered on the
+// passes before that export (every 10 ms when the round thread is idle), only after it.
+static void testPublisherOffersAgainOnlyAfterAnExport() {
+    GpapPublisher pub(1000);
+    long offers = 0;
+    const auto refuse = [&](int *, int) { offers++; return false; };
+    pub.publish({1, 2, 0, 3, 4, 0}, 0, refuse);
+    const long first = offers;
+    for (int i = 0; i < 10; i++) pub.publish({}, 0, refuse);
+    CHECK(offers == first && pub.waitingInts() == 6);
+    pub.publish({}, 1, refuse);
+    CHECK(offers > first && pub.waitingInts() == 6);
+    std::vector<int> taken;
+    pub.publish({}, 2, [&](int *lits, int len) { taken.insert(taken.end(), lits, lits + len); taken.push_back(0); return true; });
+    CHECK(taken == (std::vector<int>{1, 2, 0, 3, 4, 0}) && pub.waitingInts() == 0);
+    LOG(V2_INFO, "testPublisherOffersAgainOnlyAfterAnExport: ok\n");
+}
+
+// The store refuses by clause length (its bucket for that length is full): once it refuses one, the rest
+// of that length wait, in order, without an offer, while other lengths still go in.
+static void testPublisherSkipsALengthTheStoreRefused() {
+    GpapPublisher pub(1000);
+    long offers = 0;
+    const auto noBinaries = [&](int *, int len) { offers++; return len != 2; };
+    std::vector<int> found;
+    for (int i = 1; i <= 100; i++) found.insert(found.end(), {i, i + 1, 0, -i, 0});
+    pub.publish(std::move(found), 0, noBinaries);
+    CHECK(pub.accepted() == 100 && pub.refusals() == 1 && offers == 101 && pub.waitingInts() == 300);
+    std::vector<int> taken;
+    pub.publish({}, 1, [&](int *lits, int len) { taken.insert(taken.end(), lits, lits + len); return true; });
+    CHECK(taken.size() == 200 && taken[0] == 1 && taken[1] == 2 && taken[198] == 100 && taken[199] == 101);
+    LOG(V2_INFO, "testPublisherSkipsALengthTheStoreRefused: ok\n");
 }
 
 // Only the formula's clauses reach the GPU: an incremental job's payload follows them with INT32_MAX
@@ -1498,6 +1572,64 @@ static void testFoundKeepsEachClauseOnce() {
     LOG(V2_INFO, "testFoundKeepsEachClauseOnce: ok\n");
 }
 
+// The interface tells its publisher about each of sharing's exports: clauses that the full post-buffer
+// refused are not offered again before sharing's next export, and are taken after it.
+static void testRefusedClausesWaitForSharingsNextExport(mgi::DeferredAPI &api) {
+    GpuClauseInterface g(api, gpapParams(true), false);
+    const GpapPublisher &pub = InterfaceTestGpuClause::publisher(g);
+    const auto binaries = [](int from, int n) {
+        std::vector<int> c;
+        for (int i = from; i < from + n; i++) c.insert(c.end(), {i, i + 1, 0});
+        return c;
+    };
+    InterfaceTestGpuClause::publish(g, binaries(1, 600000));   // past the post-buffer's 1M literals
+    g.retrieveClauseBufferToShare(1000);   // this export makes it refuse, once its storage is full
+    for (int from = 600001, i = 0; i < 40 && pub.refusals() == 0; from += 50000, i++)
+        InterfaceTestGpuClause::publish(g, binaries(from, 50000));
+    const long accepted = pub.accepted(), refusals = pub.refusals();
+    CHECK(refusals > 0);
+    for (int i = 0; i < 10; i++) InterfaceTestGpuClause::publish(g, {});
+    CHECK(pub.accepted() == accepted && pub.refusals() == refusals);
+    g.retrieveClauseBufferToShare(1000);
+    InterfaceTestGpuClause::publish(g, {});
+    CHECK(pub.accepted() > accepted);
+    LOG(V2_INFO, "testRefusedClausesWaitForSharingsNextExport: ok (%ld refusals, then %ld taken)\n", refusals,
+        pub.accepted() - accepted);
+}
+
+// While sharing exports from another thread, which makes the post-buffer refuse clauses at times, every
+// clause handed to the interface's publisher reaches sharing once: refused ones are offered again, none is
+// lost and none comes twice.
+static void testPublishingLosesNothingUnderExports(mgi::DeferredAPI &api) {
+    GpuClauseInterface g(api, gpapParams(true), false);
+    const GpapPublisher &pub = InterfaceTestGpuClause::publisher(g);
+    std::atomic_bool done{false};
+    std::vector<std::vector<int>> exported;
+    const auto exportOnce = [&]() {
+        for (auto &c : exportedClauses(g, 1 << 20)) exported.push_back(std::move(c));
+    };
+    std::thread exporter([&]() { while (!done) exportOnce(); });
+    const int kBatches = 200, kPerBatch = 500;   // 100,000 distinct clauses of two literals
+    for (int b = 0; b < kBatches; b++) {
+        std::vector<int> found;
+        for (int i = 0; i < kPerBatch; i++) found.insert(found.end(), {b * kPerBatch + i + 1, b * kPerBatch + i + 2, 0});
+        InterfaceTestGpuClause::publish(g, std::move(found));
+    }
+    done = true;
+    exporter.join();
+    for (int i = 0; i < 3 && pub.waitingInts() > 0; i++) {   // the refused ones, offered again after an export
+        exportOnce();
+        InterfaceTestGpuClause::publish(g, {});
+    }
+    exportOnce();
+    std::sort(exported.begin(), exported.end());
+    CHECK(std::adjacent_find(exported.begin(), exported.end()) == exported.end());
+    CHECK(pub.dropped() == 0 && pub.waitingInts() == 0);
+    CHECK((long)exported.size() == (long)kBatches * kPerBatch && pub.accepted() == (long)exported.size());
+    LOG(V2_INFO, "testPublishingLosesNothingUnderExports: ok (%zu clauses, %ld refusals)\n", exported.size(),
+        pub.refusals());
+}
+
 // Sharing's merge reads the GPU's clauses in place, so they must outlive it (freed memory holds junk in
 // this binary). Both of sharing's merges: the default and the priority-based one (-pbbm).
 static void testSharingMergesGpuClauses(mgi::DeferredAPI &api, bool priorityBased) {
@@ -1618,6 +1750,12 @@ int main(int argc, char *argv[]) {
     testRoundInputDropsTheOldestPastItsCap();
     testRoundInputDropsUnitsLast();
     testRoundInputLosesNothingUnderConcurrentUse();
+    testPublisherOffersRefusedClausesAgain();
+    testPublisherDropsTheOldestPastItsCap();
+    testPublisherOffersAgainOnlyAfterAnExport();
+    testPublisherSkipsALengthTheStoreRefused();
+    testRefusedClausesWaitForSharingsNextExport(api);
+    testPublishingLosesNothingUnderExports(api);
     testApiSourceMakesOnFirstUse(api);
     testInterfaceMakesNoApiWhenCreated(api);
     testGpapOffStaysIdle(api);

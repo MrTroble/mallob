@@ -20,6 +20,7 @@
 #include "app/sat/job/algo_rebar.hpp"
 #include "app/sat/job/algo_gpap.hpp"
 #include "app/sat/job/gpu_api_source.hpp"
+#include "app/sat/gpap/publisher.hpp"
 #include "app/sat/gpap/round_input.hpp"
 
 class InterfaceTestGpuClause;
@@ -190,6 +191,7 @@ public:
     {
         int nbExportedClauses, nbExportedLits;
         auto result = _post_buffer.exportBuffer(limit, nbExportedClauses, nbExportedLits);
+        _post_buffer_exports++;
         LOG(V2_INFO, "[GPU] post-buf yielded %lu clauses from GPU for sharing\n", nbExportedClauses);
         return result;
     }
@@ -200,6 +202,10 @@ private:
     std::future<void> _fut_post; // retrieves and processes GPU results
     std::atomic_bool _terminate{false};
     std::atomic_bool _suspended{false};
+    std::atomic_long _post_buffer_exports{0}; // how many times sharing exported from the post-buffer
+#ifdef MALLOB_USE_GPAP
+    GpapPublisher _publisher{size_t(1) << 20}; // GPAP's clauses into the post-buffer, refused ones offered again after an export
+#endif
 
 #ifndef MALLOB_USE_GPAP
     // ReBaR's input: every shared clause, from which a round takes a page of related ones.
@@ -278,19 +284,11 @@ private:
 #endif
     }
 #ifdef MALLOB_USE_GPAP
-    // Hands GPAP's clauses to the post-buffer, which refuses a clause while sharing exports from it or when
-    // the bucket for the clause's length is full: that clause is lost.
+    // Hands GPAP's clauses to the post-buffer, after any it refused before (GpapPublisher).
     void publish(std::vector<int> &&found)
     {
-        size_t start = 0;
-        for (size_t i = 0; i < found.size(); i++)
-        {
-            if (found[i] != 0)
-                continue;
-            const int len = (int)(i - start);
-            _post_buffer.addClause({found.data() + start, len, len});
-            start = i + 1;
-        }
+        _publisher.publish(std::move(found), _post_buffer_exports.load(), [this](int *lits, int len)
+                           { return _post_buffer.addClause({lits, len, len}); });
     }
 #else
     void runProcessGpuResults()
