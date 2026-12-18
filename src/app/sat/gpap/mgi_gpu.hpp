@@ -58,6 +58,17 @@ public:
     // Bytes this plug holds on the device: the bounce and null buffers, and every buffer it took
     // from MGI, in use or kept for reuse.
     int64_t deviceBytes() const { return onDevice_; }
+    // What this plug did since it opened: host transfers each way (a launch's new parameter block
+    // is an upload too), device-to-device copies (copy(), and the view a launch makes of each offset
+    // argument), kernel launches, and the time spent waiting for the device to finish a launch.
+    struct Traffic {
+        int64_t uploads = 0, bytesUp = 0;
+        int64_t downloads = 0, bytesDown = 0;
+        int64_t copies = 0, bytesCopied = 0;
+        int64_t launches = 0;
+        double waitSeconds = 0;
+    };
+    const Traffic &traffic() const { return traffic_; }
 
     gpap_status alloc(size_t bytes, gpap::GpuMem *out) override;
     void free(gpap::GpuMem m) override;
@@ -104,5 +115,6 @@ private:
     std::map<size_t, std::vector<gpap::GpuMem>> spare_;   // freed buffers, by size class
     int64_t held_ = 0;           // bytes this plug holds: the bounce and null buffers, and sizes_
     int64_t onDevice_ = 0;       // deviceBytes()
+    Traffic traffic_;
     std::unordered_map<std::string, std::vector<ParamBlock>> params_;   // per kernel, oldest first
 };

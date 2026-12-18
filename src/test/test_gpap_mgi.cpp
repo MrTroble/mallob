@@ -254,6 +254,39 @@ static void testMgiGpuBudgetIsHard(mgi::DeferredAPI &api) {
     LOG(V2_INFO, "testMgiGpuBudgetIsHard: ok\n");
 }
 
+// What the plug moves and launches, for the rounds' logs: host bytes each way, device-to-device
+// copies, kernel launches (a new parameter block is one more upload), and the wait for the device.
+// A shared plug counts into the MgiGpu it shares.
+static void testMgiGpuCountsTraffic(mgi::DeferredAPI &api) {
+    using gpap::buf; using gpap::i32; using gpap::GpuMem;
+    std::unique_ptr<MgiGpu> g;
+    CHECK(MgiGpu::open(api, size_t(1) << 30, &g) == GPAP_OK);
+    const MgiGpu::Traffic t0 = g->traffic();
+    CHECK(t0.uploads == 0 && t0.bytesUp == 0 && t0.downloads == 0 && t0.bytesDown == 0);
+    CHECK(t0.copies == 0 && t0.bytesCopied == 0 && t0.launches == 0 && t0.waitSeconds == 0);
+    std::vector<int8_t> a(1000, 3), back(400);
+    GpuMem A = 0, B = 0;
+    CHECK(g->alloc(1000, &A) == GPAP_OK && g->alloc(1000, &B) == GPAP_OK);
+    CHECK(g->upload(A, a.data(), 1000) == GPAP_OK);
+    CHECK(g->download(back.data(), A, 100, 400) == GPAP_OK);
+    CHECK(g->copy(B, A, 300) == GPAP_OK);
+    MgiGpu::Traffic t = g->traffic();
+    CHECK(t.uploads == 1 && t.bytesUp == 1000 && t.downloads == 1 && t.bytesDown == 400);
+    CHECK(t.copies == 1 && t.bytesCopied == 300 && t.launches == 0);
+    // A launch with a new parameter block uploads it first; an offset argument is a device copy.
+    CHECK(g->run("fill_i8", 1000, 1, {buf(B), i32(7), i32(1000)}) == GPAP_OK);
+    CHECK(g->run("fill_i8", 900, 1, {buf(B, 100), i32(5), i32(900)}) == GPAP_OK);
+    t = g->traffic();
+    CHECK(t.launches == 2 && t.uploads == 3 && t.copies == 2 && t.bytesCopied == 300 + 900);
+    CHECK(g->download(back.data(), B, 0, 400) == GPAP_OK && back == std::vector<int8_t>(400, 7));
+    CHECK(g->traffic().waitSeconds > 0 && g->traffic().downloads == 2);
+    std::unique_ptr<gpap::Gpu> shared = g->share();
+    CHECK(shared->upload(A, a.data(), 10) == GPAP_OK && g->traffic().bytesUp == t.bytesUp + 10);
+    g->free(A);
+    g->free(B);
+    LOG(V2_INFO, "testMgiGpuCountsTraffic: ok\n");
+}
+
 static void testMgiKnownAnswer(mgi::DeferredAPI &api) {
     gpap_formula *f = tinyFormula();
     std::unique_ptr<MgiGpu> g;
@@ -858,6 +891,7 @@ int main(int argc, char *argv[]) {
     mgi::DeferredAPI api = mgi::initMGI();
     testMgiGpuBasics(api);
     testMgiGpuBudgetIsHard(api);
+    testMgiGpuCountsTraffic(api);
     testMgiKnownAnswer(api);
     testSharedPlug(api);
     testFormulaClausesFromPayload();

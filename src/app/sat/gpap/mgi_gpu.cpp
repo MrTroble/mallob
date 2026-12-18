@@ -1,6 +1,7 @@
 #include "app/sat/gpap/mgi_gpu.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 #include <gpap/opencl_launch.hpp>
@@ -185,7 +186,9 @@ void MgiGpu::free(gpap::GpuMem m) {
 gpap_status MgiGpu::sync() {
     gpap_status st = GPAP_OK;
     if (last_) {
+        const auto start = std::chrono::steady_clock::now();
         api_.waitTasks(one(last_));
+        traffic_.waitSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         // Without MALLOB_ASSERT, MGI ignores the errors it gets: read the launch's own status.
         if (api_.getStatus(one(last_)).at(0) == mgi::TaskStatus::Error) {
             gpap::set_error("MGI: a kernel launch failed on the device");
@@ -214,6 +217,8 @@ gpap_status MgiGpu::upload(gpap::GpuMem dst, const void *src, size_t bytes) {
         api_.writeMemory(bounce_, one(update));
         api_.copyMemoryWait(bounce_, asMemory(dst), one(mgi::MemoryCopyInfo{n, 0, done}));
     }
+    traffic_.uploads++;
+    traffic_.bytesUp += (int64_t)bytes;
     return GPAP_OK;
 }
 
@@ -228,6 +233,8 @@ gpap_status MgiGpu::download(void *dst, gpap::GpuMem src, size_t offset, size_t 
         const auto lock = api_.readMemory(bounce_, one(mgi::ReadInfo{n, 0}));
         std::memcpy(bytesOut + done, lock.ptr[0], n);
     }
+    traffic_.downloads++;
+    traffic_.bytesDown += (int64_t)bytes;
     return GPAP_OK;
 }
 
@@ -235,6 +242,8 @@ gpap_status MgiGpu::copy(gpap::GpuMem dst, gpap::GpuMem src, size_t bytes) {
     if (bytes == 0) return GPAP_OK;
     if (const gpap_status st = sync(); st != GPAP_OK) return st;
     api_.copyMemoryWait(asMemory(src), asMemory(dst), one(mgi::MemoryCopyInfo{bytes, 0, 0}));
+    traffic_.copies++;
+    traffic_.bytesCopied += (int64_t)bytes;
     return GPAP_OK;
 }
 
@@ -289,6 +298,8 @@ gpap_status MgiGpu::view(gpap::GpuMem src, size_t offset, gpap::GpuMem *out) {
         return st;
     }
     api_.copyMemoryWait(asMemory(src), asMemory(v), one(mgi::MemoryCopyInfo{bytes, offset, 0}));
+    traffic_.copies++;
+    traffic_.bytesCopied += (int64_t)bytes;
     *out = v;
     return GPAP_OK;
 }
@@ -349,6 +360,7 @@ gpap_status MgiGpu::run(const char *key, int64_t n0, int64_t n1,
     }
     if (last_) api_.freeObj(last_);
     last_ = tasks.at(0);
+    traffic_.launches++;
     views_.insert(views_.end(), launchViews.begin(), launchViews.end());
     return GPAP_OK;
 }
