@@ -20,6 +20,7 @@
 #include "app/sat/job/algo_rebar.hpp"
 #include "app/sat/job/algo_gpap.hpp"
 #include "app/sat/job/gpu_api_source.hpp"
+#include "app/sat/gpap/round_input.hpp"
 
 class InterfaceTestGpuClause;
 
@@ -41,6 +42,7 @@ private:
     AlgoReBaR _rebar;
 #endif
     AlgoGPAP _gpap;
+    GpapRoundInput _round_input; // GPAP's input: the clauses sharing brought since the last round
 
     const int _pageSize{65536};
 
@@ -58,7 +60,8 @@ public:
         _rebar(_mgi_api, params.verifyGPUResolvents()),
 #endif
         _gpap([this]() -> mgi::DeferredAPI & { return _api_source.get(); }, params.gpap(),
-              size_t(params.gpapMem()) << 20)
+              size_t(params.gpapMem()) << 20),
+        _round_input(size_t(params.gpapInputLits()))
     {
         this->_useBackgroundThreads = useBackgroundThreads;
         if (useBackgroundThreads)
@@ -86,6 +89,10 @@ public:
         };
         return gone(_fut_pre) && gone(_fut_post);
     }
+
+    // The job was suspended, or goes on: while it is suspended GPAP begins no round. One under way finishes,
+    // the engine's build included. ReBaR's threads do not look at it.
+    void setSuspended(bool suspended) { _suspended = suspended; }
 
     inline constexpr static bool canUseGPU()
     {
@@ -163,7 +170,11 @@ public:
     // Called from MPI (sharing) side; variant for plain list of zero-terminated clauses
     void insertClausesFromSharing(const int *begin, size_t size)
     {
+#ifdef MALLOB_USE_GPAP
+        _round_input.add(std::vector<int>(begin, begin + size));
+#else
         _pre_buffer.insert(begin, begin + size);
+#endif
     }
 
     // Called from MPI (sharing) side
@@ -176,12 +187,16 @@ public:
     }
 
 private:
-    // Our two background workers:
+    // Our two background workers (ReBaR). A GPAP build runs only the first, GPAP's rounds.
     std::future<void> _fut_pre;  // prepares and submits GPU tasks
     std::future<void> _fut_post; // retrieves and processes GPU results
     std::atomic_bool _terminate{false};
+    std::atomic_bool _suspended{false};
 
+#ifndef MALLOB_USE_GPAP
+    // ReBaR's input: every shared clause, from which a round takes a page of related ones.
     EnvironmentalClauseStore _pre_buffer;
+#endif
 
     void launchBackgroundThreads()
     {
@@ -190,11 +205,14 @@ private:
 #ifdef MALLOB_USE_GPAP
         if (!_gpap.enabled())
             return;
-#endif
+        _fut_pre = ProcessWideThreadPool::get().addTask([&]()
+                                                        { runGpapRounds(); });
+#else
         _fut_pre = ProcessWideThreadPool::get().addTask([&]()
                                                         { runPrepareGpuCalls(); });
         _fut_post = ProcessWideThreadPool::get().addTask([&]()
                                                          { runProcessGpuResults(); });
+#endif
     }
     void joinBackgroundThreads()
     {
@@ -205,6 +223,18 @@ private:
             _fut_post.get();
     }
 
+#ifdef MALLOB_USE_GPAP
+    // GPAP's rounds, back to back on one thread: each takes what sharing brought since the last one and
+    // hands it to GPAP. With nothing new to take, or while the job is suspended, it looks again 10 ms later.
+    void runGpapRounds()
+    {
+        while (!_terminate)
+        {
+            if (_suspended || !prepareGpuCall())
+                usleep(10 * 1000);
+        }
+    }
+#else
     void runPrepareGpuCalls()
     {
         while (!_terminate)
@@ -215,22 +245,28 @@ private:
             pause();
         }
     }
+#endif
     // A second between rounds, cut short once the interface stops.
     void pause()
     {
         for (int i = 0; i < 100 && !_terminate; i++)
             usleep(10 * 1000);
     }
-    // One round: a page of cohesive clauses from the pre-buffer to the GPU.
-    void prepareGpuCall()
+    // One round. GPAP: the clauses since the last round to GPAP; false if no clause came.
+    // ReBaR: a page of cohesive clauses from the pre-buffer to the GPU.
+    bool prepareGpuCall()
     {
-        const auto &clauses = _pre_buffer.getSelection(_pageSize);
 #ifdef MALLOB_USE_GPAP
+        const std::vector<int> clauses = _round_input.take();
         _gpap.pushClausesToGpu(mgi::span<const int>(clauses));
+        return !clauses.empty();
 #else
+        const auto &clauses = _pre_buffer.getSelection(_pageSize);
         _rebar.pushClausesToGpu(mgi::span<const int>(clauses));
+        return true;
 #endif
     }
+#ifndef MALLOB_USE_GPAP
     void runProcessGpuResults()
     {
         while (!_terminate)
@@ -252,6 +288,7 @@ private:
             pause();
         }
     }
+#endif
 
     inline mgi::Memory getFromCacheOr();
 

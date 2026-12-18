@@ -134,6 +134,7 @@ void ForkedSatJob::loadIncrements() {
 void ForkedSatJob::appl_suspend() {
     if (!_initialized) return;
 
+    _gpu_clauses.setSuspended(true);
     _core_alloc.returnAllCores();
 
     _solver->setSolvingState(SolvingStates::SUSPENDED);
@@ -143,6 +144,7 @@ void ForkedSatJob::appl_suspend() {
 void ForkedSatJob::appl_resume() {
     if (!_initialized) return;
 
+    _gpu_clauses.setSuspended(false);
     if (_core_alloc.empty()) {
         _core_alloc.requestCores(getNumThreads());
         setNumThreads(_core_alloc.getNbAllocated());

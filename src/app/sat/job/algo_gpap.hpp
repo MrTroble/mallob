@@ -26,8 +26,8 @@
 // one GPAP engine per job, built over the job's formula on the GPU through MGI (MgiGpu). -gpap=1
 // turns it on in a MALLOB_USE_GPAP build; otherwise it does nothing.
 //
-// This is the integration's base: the engine is built once and kept, and each round hands over a page
-// of related shared clauses from MGI's pre-buffer, but no algorithm uses them yet. A round only counts
+// This is the integration's base: the engine is built once and kept, and each round hands over the
+// clauses sharing brought since the last one, but no algorithm uses them yet. A round only counts
 // them, and pullResolveFromGPU returns nothing. An algorithm goes into pushClausesToGpu, and what it
 // returns goes out through pullResolveFromGPU.
 //
@@ -48,7 +48,7 @@ public:
         int64_t deviceBytes = 0; // what MGI holds on the GPU for the engine
         bool built = false;      // the engine is up
         bool failed = false;     // making the API, opening the GPU or the build failed: no more tries
-        int64_t rounds = 0, sharedClauses = 0, sharedLits = 0; // rounds with the engine up, and what they took
+        int64_t rounds = 0, sharedClauses = 0, sharedLits = 0; // rounds that took clauses, and what they took
     };
 
     // mgiApi hands out MGI's API, asked for once the formula is there and a round needs the GPU.
@@ -102,13 +102,13 @@ public:
     // and later rounds do nothing (GpuClauseInterface::stopBackgroundThreads).
     void requestStop() { _stop = true; }
 
-    // One round, with a page of shared clauses, zero-terminated. The first round after the formula
-    // came opens the GPU and builds the engine.
+    // One round, with the clauses shared since the last one, zero-terminated. The first round after the
+    // formula came opens the GPU and builds the engine.
     inline void pushClausesToGpu(mgi::span<const int> clauses)
     {
         if (!_enabled || _stop || _stats.failed) return;
         if (!_stats.built && !buildEngine()) return;
-        _stats.rounds++;
+        if (!clauses.empty()) _stats.rounds++;
         for (int lit : clauses) {
             if (lit == 0) _stats.sharedClauses++;
             else _stats.sharedLits++;
