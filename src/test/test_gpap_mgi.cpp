@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <list>
 #include <memory>
 #include <stdexcept>
@@ -308,6 +309,62 @@ static void testMgiGpuCountsTraffic(mgi::DeferredAPI &api) {
     g->free(A);
     g->free(B);
     LOG(V2_INFO, "testMgiGpuCountsTraffic: ok\n");
+}
+
+// Whether MGI runs on NVIDIA's OpenCL: MGI takes the first full-profile platform with a GPU.
+static bool mgiOnNvidia() {
+    cl_uint n = 0;
+    if (clGetPlatformIDs(0, nullptr, &n) != CL_SUCCESS || n == 0) return false;
+    std::vector<cl_platform_id> platforms(n);
+    clGetPlatformIDs(n, platforms.data(), nullptr);
+    for (cl_platform_id p : platforms) {
+        char profile[64] = {0}, name[256] = {0};
+        cl_uint gpus = 0;
+        clGetPlatformInfo(p, CL_PLATFORM_PROFILE, sizeof(profile) - 1, profile, nullptr);
+        if (std::string(profile) != "FULL_PROFILE") continue;
+        if (clGetDeviceIDs(p, CL_DEVICE_TYPE_GPU, 0, nullptr, &gpus) != CL_SUCCESS || gpus == 0) continue;
+        clGetPlatformInfo(p, CL_PLATFORM_NAME, sizeof(name) - 1, name, nullptr);
+        return std::string(name).find("NVIDIA") != std::string::npos;
+    }
+    return false;
+}
+
+// On NVIDIA the plug polls, and waiting for the GPU does not burn a core (that driver's own wait spins): over a
+// sweep of 1,998,000 pairs the calling thread's CPU time stays under half the wall time. On any other driver the
+// plug waits in the driver, and only the sweep's result is checked.
+static void testMgiGpuWaitsWithoutSpinning(mgi::DeferredAPI &api) {
+    std::vector<int32_t> lits, lens;   // 120,000 distinct clauses of 3 literals over 3,009 variables
+    for (int i = 0; i < 120000; i++) {
+        lits.insert(lits.end(), {i % 997 + 1, -(998 + i % 1003), 2001 + i % 1009});
+        lens.push_back(3);
+    }
+    gpap_formula *f = nullptr;
+    CHECK(gpap_formula_from_clauses(3009, lits.data(), lens.data(), (int32_t)lens.size(), &f) == GPAP_OK);
+    std::unique_ptr<MgiGpu> g;
+    CHECK(MgiGpu::open(api, size_t(256) << 20, &g) == GPAP_OK);
+    gpap_engine *e = nullptr;
+    CHECK(gpap::engine_create_on(f, nullptr, g->share(), &e) == GPAP_OK);
+    std::vector<int32_t> pool;   // both signs of 1,000 variables
+    for (int v = 1; v <= 1000; v++) pool.insert(pool.end(), {v, -v});
+    timespec c0, c1;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+    const auto start = std::chrono::steady_clock::now();
+    gpap_probe *p = nullptr;
+    CHECK(gpap_probe_combinations(e, pool.data(), (int32_t)pool.size(), 2, nullptr, &p) == GPAP_OK);
+    const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+    const double cpu = (double)(c1.tv_sec - c0.tv_sec) + (double)(c1.tv_nsec - c0.tv_nsec) * 1e-9;
+    gpap_probe_stats st{};
+    gpap_probe_stats_get(p, &st);
+    gpap_probe_free(p);
+    CHECK(st.probed == 1998000 && st.exhausted == 1);
+    const bool polls = g->pollsWhileWaiting();
+    CHECK(polls == mgiOnNvidia());
+    if (polls) CHECK(wall > 0 && cpu < 0.5 * wall);
+    gpap_engine_free(e);
+    gpap_formula_free(f);
+    LOG(V2_INFO, "testMgiGpuWaitsWithoutSpinning: ok (%.3f s CPU in a %.3f s sweep, waiting %s)\n", cpu, wall,
+        polls ? "by polling" : "in the driver");
 }
 
 static void testMgiKnownAnswer(mgi::DeferredAPI &api) {
@@ -915,6 +972,7 @@ int main(int argc, char *argv[]) {
     testMgiGpuBasics(api);
     testMgiGpuBudgetIsHard(api);
     testMgiGpuCountsTraffic(api);
+    testMgiGpuWaitsWithoutSpinning(api);
     testMgiKnownAnswer(api);
     testSharedPlug(api);
     testFormulaClausesFromPayload();

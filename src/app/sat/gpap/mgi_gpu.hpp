@@ -20,14 +20,16 @@
 // MGI's defects are worked around here, not fixed:
 //  * MGI's queue may run out of order, and its transfers do not wait for queued kernels. So every
 //    launch waits for the previous one, and every transfer first waits for the last launch.
-//  * MGI's reads and writes of device-only memory leak a staging buffer each. So host transfers
-//    go through one persistent host-visible bounce buffer, copied to and from on the device.
-//  * MGI's freeObj does not release a buffer. So free() keeps it, and alloc() first hands out the
+//  * MGI's reads and writes of device-only memory leaked a staging buffer each, and its freeObj did not
+//    release a buffer (both fixed in MGI since). So host transfers go through one persistent host-visible
+//    bounce buffer, copied to and from on the device, and free() keeps a buffer, and alloc() first hands out the
 //    smallest kept buffer that fits and is at most twice the size asked. A new buffer is allocated
 //    up to a quarter larger than asked, so near sizes share a size class. The device memory held
 //    (deviceBytes) then grows only with the sizes seen, but it is not bounded by the budget: the
 //    budget, which alloc() enforces and the grant reports, counts the bytes asked for in use, not the
 //    rounding or the buffers kept.
+//  * MGI waits for a task in the OpenCL driver, and NVIDIA's spins there, taking a core while the GPU
+//    works. So on NVIDIA sync() flushes the launch's queue and polls its status, sleeping between polls.
 //  * Without MALLOB_ASSERT, MGI ignores the errors its calls return. So run() refuses a launch MGI
 //    could not queue, and a launch that failed on the device fails the next transfer.
 //
@@ -72,6 +74,8 @@ public:
         double waitSeconds = 0;
     };
     const Traffic &traffic() const { return traffic_; }
+    // Whether it waits for a launch by polling and sleeping (true) or in the driver (false).
+    bool pollsWhileWaiting() const { return pollWaits_; }
 
     gpap_status alloc(size_t bytes, gpap::GpuMem *out) override;
     void free(gpap::GpuMem m) override;
@@ -101,6 +105,12 @@ private:
     // Waits for the last launch, then frees the offset views of finished launches. GPAP_ERR_CUDA if
     // that launch failed.
     gpap_status sync();
+    // Waits for `task`. On NVIDIA (pollWaits_) it sleeps between polls: the driver's own wait (MGI's
+    // waitTasks) spins, which takes a core from the solvers. Other drivers wait themselves: PoCL's launches
+    // complete only while a thread waits on them.
+    void waitWithoutSpinning(mgi::Task task);
+    static constexpr int kPollMicros = 50;
+    bool pollWaits_ = false;   // MGI runs on NVIDIA's OpenCL
     // The device copy of a parameter block, kept for reuse (at most 8 per kernel).
     gpap_status paramBlock(const std::string &key, const std::vector<int64_t> &values,
                            gpap::GpuMem *out);

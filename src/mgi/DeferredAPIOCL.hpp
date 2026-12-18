@@ -207,6 +207,12 @@ namespace mgi
             return least;
         }
 
+        // Whether this runs on NVIDIA's OpenCL, whose wait for a task spins, taking a CPU core.
+        bool onNvidia() const
+        {
+            return init.platform.getInfo<CL_PLATFORM_NAME>().find("NVIDIA") != std::string::npos;
+        }
+
         Kernel loadKernel(const std::string &file, const KernelCache &cache = {})
         {
             // TODO Caching

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <thread>
 
 #include <gpap/opencl_launch.hpp>
 
@@ -98,6 +99,11 @@ gpap_status MgiGpu::open(mgi::DeferredAPI &api, size_t memBytes, std::unique_ptr
     if (const size_t device = api.maxAllocationSize(); device > 0) deviceMaxBuffer = (int64_t)device;
 #endif
     out->reset(new MgiGpu(api, memBytes, deviceMaxBuffer, kernel, memories[0], memories[1]));
+#ifdef MGI_API_OCL_HOST
+    (*out)->pollWaits_ = api.onNvidia();
+#endif
+    LOG(V3_VERB, "[MgiGpu] waits for a launch %s\n",
+        (*out)->pollWaits_ ? "by polling, sleeping between polls" : "in the driver");
     return GPAP_OK;
 }
 
@@ -186,11 +192,27 @@ void MgiGpu::free(gpap::GpuMem m) {
     sizes_.erase(it);
 }
 
+void MgiGpu::waitWithoutSpinning(mgi::Task task) {
+#ifdef MGI_API_OCL_HOST
+    if (pollWaits_) {
+        const cl_event event = (cl_event)task.internal;
+        cl_command_queue queue = nullptr;   // MGI never flushes it, and a launch that is only polled may stay in it
+        if (clGetEventInfo(event, CL_EVENT_COMMAND_QUEUE, sizeof(queue), &queue, nullptr) == CL_SUCCESS && queue)
+            clFlush(queue);
+        cl_int status = CL_QUEUED;   // then submitted, running, complete (0), or an error (negative)
+        while (clGetEventInfo(event, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(status), &status, nullptr) ==
+                   CL_SUCCESS && status > CL_COMPLETE)
+            std::this_thread::sleep_for(std::chrono::microseconds(kPollMicros));
+    }
+#endif
+    api_.waitTasks(one(task));   // done by now where polled: this returns at once
+}
+
 gpap_status MgiGpu::sync() {
     gpap_status st = GPAP_OK;
     if (last_) {
         const auto start = std::chrono::steady_clock::now();
-        api_.waitTasks(one(last_));
+        waitWithoutSpinning(last_);
         traffic_.waitSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         // Without MALLOB_ASSERT, MGI ignores the errors it gets: read the launch's own status.
         if (api_.getStatus(one(last_)).at(0) == mgi::TaskStatus::Error) {
