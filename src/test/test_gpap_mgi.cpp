@@ -610,10 +610,10 @@ static void compareSpeed(mgi::DeferredAPI &api, const std::string &dir) {
 // AlgoGPAP's friend (algo_gpap.hpp): the shared literals the next round would take.
 class InterfaceTestAlgoGPAP {
 public:
-    // A copy of the formula, as clauses or as GPAP's formula, outside the engine.
+    // A copy of the formula outside the engine (GpapEngine::build frees GPAP's own copy once it built).
     static bool holdsFormula(AlgoGPAP &a) {
         auto lock = a._mtx_formula.getLock();
-        return !a._formula.empty() || a._f != nullptr;
+        return !a._formula.empty();
     }
 };
 
@@ -933,6 +933,27 @@ static void testGpapFailsOnce(mgi::DeferredAPI &api) {
     LOG(V2_INFO, "testGpapFailsOnce: ok\n");
 }
 
+// GPAP's engine on its own (GpapEngine): it builds over the formula's clauses, an empty one left out, and closing
+// it frees the engine and the plug while what MGI moved stays readable. A build that does not fit its memory says
+// which step failed.
+static void testEngineBuildsAndCloses(mgi::DeferredAPI &api) {
+    GpapEngine e;
+    const char *step = nullptr;
+    std::vector<int> formula = {-1, 2, 0, 0, -2, 3, 0, 4, -5, 0};
+    CHECK(e.build(api, size_t(256) << 20, std::move(formula), step) == GPAP_OK);
+    CHECK(e.open() && e.handle() != nullptr && e.vars() == 5 && e.clauses() == 3 && e.deviceBytes() > 0);
+    const MgiGpu::Traffic t = e.traffic();
+    CHECK(t.uploads > 0);
+    e.close();
+    CHECK(!e.open() && e.handle() == nullptr && e.deviceBytes() == 0);
+    CHECK(e.traffic().uploads == t.uploads && e.traffic().launches == t.launches);
+    GpapEngine small;
+    std::vector<int> big = bigPayload();
+    CHECK(small.build(api, size_t(9) << 20, std::move(big), step) != GPAP_OK);
+    CHECK(std::string(step) == "building the engine" && !small.open());
+    LOG(V2_INFO, "testEngineBuildsAndCloses: ok\n");
+}
+
 // A job that ends before its first round never makes the API or builds the engine (requestStop).
 static void testGpapStopBeforeBuild(mgi::DeferredAPI &api) {
     int made = 0;
@@ -1176,6 +1197,7 @@ int main(int argc, char *argv[]) {
     testSharingMergesGpuClauses(api, false);
     testSharingMergesGpuClauses(api, true);
     testGpapFailsOnce(api);
+    testEngineBuildsAndCloses(api);
     testGpapBuildsConcurrently();
     testGpapStopBeforeBuild(api);
     testGpapKeepsNoFormulaCopy(api);

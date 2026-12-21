@@ -1,9 +1,7 @@
 #pragma once
 
-#include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>
 #include <functional>
 #include <stdexcept>
 #include <vector>
@@ -14,17 +12,14 @@
 #include "util/sys/timer.hpp"
 
 #ifdef MALLOB_USE_GPAP
-#include <memory>
-
 #include <gpap/gpap.h>
-#include <gpap/gpu_api.hpp>
 
-#include "app/sat/gpap/mgi_gpu.hpp"
+#include "app/sat/gpap/engine.hpp"
 #endif
 
 // GPAP (github.com/yogevshalmon/gpap) in mallob's GPU clause interface (gpu_clause_interface.hpp):
-// one GPAP engine per job, built over the job's formula on the GPU through MGI (MgiGpu). -gpap=1
-// turns it on in a MALLOB_USE_GPAP build; otherwise it does nothing.
+// one GPAP engine per job (GpapEngine, gpap/engine.hpp), built over the job's formula on the GPU through
+// MGI. -gpap=1 turns it on in a MALLOB_USE_GPAP build; otherwise it does nothing.
 //
 // This is the integration's base: the engine is built once and kept, and each round hands over the
 // clauses sharing brought since the last one, but no algorithm uses them yet. A round only counts
@@ -69,10 +64,6 @@ public:
         if (_stats.built)
             LOG(V2_INFO, "[GPAP] %lld rounds took %lld shared clauses (%lld literals)\n", (long long) _stats.rounds,
                 (long long) _stats.sharedClauses, (long long) _stats.sharedLits);
-#ifdef MALLOB_USE_GPAP
-        gpap_engine_free(_e);
-        gpap_formula_free(_f);
-#endif
     }
 
     // Whether this build has GPAP.
@@ -86,6 +77,10 @@ public:
     }
     bool enabled() const { return _enabled; }
     Stats stats() const { return _stats; }
+#ifdef MALLOB_USE_GPAP
+    // What MGI moved for the engine so far, also once a failure closed it.
+    MgiGpu::Traffic traffic() const { return _engine.traffic(); }
+#endif
 
     // The formula's clauses, zero-terminated. Only the first counts: the engine is built over it, and
     // a solver restart hands the same formula over again.
@@ -132,9 +127,7 @@ private:
 
 
 #ifdef MALLOB_USE_GPAP
-    std::unique_ptr<MgiGpu> _gpu;
-    gpap_formula *_f = nullptr;
-    gpap_engine *_e = nullptr;
+    GpapEngine _engine;
 #endif
 
     // False until the engine is up: the formula has not come, the job stopped, or the build failed
@@ -146,68 +139,53 @@ private:
             auto lock = _mtx_formula.getLock();
             if (!_has_formula) return false;
         }
-        // Anything thrown while GPAP starts ends GPAP for this job, not the process: MGI's kernel
-        // loader lets OpenCL's exceptions through, and a large formula's copies may not fit in memory.
-        const char *step = "making MGI's API";
-        try {
-            return startEngine(step);
-        } catch (const std::exception &e) {
-            return fail(step, e.what());
-        } catch (...) {
-            return fail(step, "an exception that is not a std::exception");
-        }
+        bool stopped = false;
+        const bool up = attempt("making MGI's API", [&](const char *&step) { return startEngine(step, stopped); });
+        return up && !stopped;
 #else
         return false;
 #endif
     }
 
 #ifdef MALLOB_USE_GPAP
-    // buildEngine's steps; `step` names the one under way.
-    bool startEngine(const char *&step)
+    // buildEngine's steps; `step` names the one under way. *stopped if the job stopped while MGI's API was made.
+    gpap_status startEngine(const char *&step, bool &stopped)
     {
         const float t0 = Timer::elapsedSeconds();
         mgi::DeferredAPI &api = _mgi_api();
         const float t1 = Timer::elapsedSeconds();
         _stats.apiSeconds = t1 - t0;
-        if (_stop) return false;
-        step = "reading the formula";
+        if ((stopped = _stop)) return GPAP_OK;
         std::vector<int> formula;
         {
             auto lock = _mtx_formula.getLock();
             formula.swap(_formula); // the engine holds it from here
         }
-        std::vector<int32_t> lits, lens;
-        lits.reserve(formula.size());
-        lens.reserve(std::count(formula.begin(), formula.end(), 0));
-        int32_t vars = 0, len = 0;
-        for (int lit : formula) {
-            if (lit != 0) {
-                lits.push_back(lit);
-                vars = std::max(vars, std::abs(lit));
-                len++;
-            } else if (len > 0) { // an empty clause is left out: the solvers find it at once
-                lens.push_back(len);
-                len = 0;
-            }
-        }
-        std::vector<int>().swap(formula);
-        step = "opening the GPU through MGI";
-        if (MgiGpu::open(api, _mem_bytes, &_gpu) != GPAP_OK) return fail(step, gpap_last_error());
-        step = "building the engine";
-        gpap_status st = gpap_formula_from_clauses(vars, lits.data(), lens.data(), (int32_t) lens.size(), &_f);
-        if (st == GPAP_OK) st = gpap::engine_create_on(_f, nullptr, _gpu->share(), &_e);
-        if (st != GPAP_OK) return fail(step, gpap_last_error());
-        gpap_formula_free(_f); // the engine copied what it needs
-        _f = nullptr;
+        const gpap_status st = _engine.build(api, _mem_bytes, std::move(formula), step);
+        if (st != GPAP_OK) return st;
         _stats.buildSeconds = Timer::elapsedSeconds() - t1;
-        _stats.vars = vars;
-        _stats.clauses = (int64_t) lens.size();
-        _stats.deviceBytes = _gpu->deviceBytes();
+        _stats.vars = _engine.vars();
+        _stats.clauses = _engine.clauses();
+        _stats.deviceBytes = _engine.deviceBytes();
         _stats.built = true;
         LOG(V2_INFO, "[GPAP] engine of %lld clauses over %d variables built in %.2f s (MGI's API %.2f s); %lld MiB on the GPU\n",
             (long long) _stats.clauses, _stats.vars, _stats.buildSeconds, _stats.apiSeconds,
             (long long) (_stats.deviceBytes >> 20));
-        return true;
+        return GPAP_OK;
+    }
+
+    // Runs `f`, one step of GPAP's work. A GPAP call that fails, or anything thrown, ends GPAP for this job, not
+    // the process (fail). `step` names the step under way; `f` may narrow it. False if GPAP failed.
+    template <class F> bool attempt(const char *step, F &&f)
+    {
+        try {
+            const gpap_status st = f(step);
+            return st == GPAP_OK || fail(step, gpap_last_error());
+        } catch (const std::exception &e) {
+            return fail(step, e.what());
+        } catch (...) {
+            return fail(step, "an exception that is not a std::exception");
+        }
     }
 #endif
 
@@ -215,11 +193,7 @@ private:
     {
         LOG(V1_WARN, "[GPAP] %s failed, so the job goes on without GPAP: %s\n", what, why);
 #ifdef MALLOB_USE_GPAP
-        gpap_engine_free(_e);
-        gpap_formula_free(_f);
-        _e = nullptr;
-        _f = nullptr;
-        _gpu.reset();
+        _engine.close();
 #endif
         _stats.failed = true;
         _gave_up = true;
