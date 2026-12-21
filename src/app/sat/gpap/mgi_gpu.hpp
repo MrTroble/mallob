@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
-#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -20,14 +19,8 @@
 // MGI's defects are worked around here, not fixed:
 //  * MGI's queue may run out of order, and its transfers do not wait for queued kernels. So every
 //    launch waits for the previous one, and every transfer first waits for the last launch.
-//  * MGI's reads and writes of device-only memory leaked a staging buffer each, and its freeObj did not
-//    release a buffer (both fixed in MGI since). So host transfers go through one persistent host-visible
-//    bounce buffer, copied to and from on the device, and free() keeps a buffer, and alloc() first hands out the
-//    smallest kept buffer that fits and is at most twice the size asked. A new buffer is allocated
-//    up to a quarter larger than asked, so near sizes share a size class. The device memory held
-//    (deviceBytes) then grows only with the sizes seen, but it is not bounded by the budget: the
-//    budget, which alloc() enforces and the grant reports, counts the bytes asked for in use, not the
-//    rounding or the buffers kept.
+//  * MGI's reads and writes of device-only memory leaked a staging buffer each (fixed in MGI since). So
+//    host transfers go through one persistent host-visible bounce buffer, copied to and from on the device.
 //  * MGI waits for a task in the OpenCL driver, and NVIDIA's spins there, taking a core while the GPU
 //    works. So on NVIDIA sync() flushes the launch's queue and polls its status, sleeping between polls.
 //  * Without MALLOB_ASSERT, MGI ignores the errors its calls return. So run() refuses a launch MGI
@@ -60,9 +53,9 @@ public:
     // owns the plug it is given, so a host that creates engines one after another passes this one
     // instead. Every call goes to this MgiGpu, which must outlive the engine.
     std::unique_ptr<gpap::Gpu> share();
-    // Bytes this plug holds on the device: the bounce and null buffers, and every buffer it took
-    // from MGI, in use or kept for reuse.
-    int64_t deviceBytes() const { return onDevice_; }
+    // Bytes this plug holds on the device: the bounce and null buffers and the buffers in use. free()
+    // gives a buffer back to MGI, so the budget bounds this.
+    int64_t deviceBytes() const { return held_; }
     // What this plug did since it opened: host transfers each way (a launch's new parameter block
     // is an upload too), device-to-device copies (copy(), and the view a launch makes of each offset
     // argument), kernel launches, and the time spent waiting for the device to finish a launch.
@@ -94,11 +87,6 @@ private:
         std::vector<int64_t> values;
         gpap::GpuMem mem;
     };
-    struct Buffer {
-        size_t bytes;      // as alloc() was asked, at least 16
-        size_t allocated;  // its size class: what MGI allocated
-    };
-
     MgiGpu(mgi::DeferredAPI &api, size_t memBytes, int64_t deviceMaxBuffer, mgi::Kernel kernel, mgi::Memory bounce,
            mgi::Memory nullBuffer);
 
@@ -125,10 +113,8 @@ private:
     const mgi::Memory null_;     // 16 bytes: what a kernel gets for a "no buffer" argument
     mgi::Task last_;             // the last launch, if any
     std::vector<gpap::GpuMem> views_;                  // offset views, freed at the next sync()
-    std::unordered_map<gpap::GpuMem, Buffer> sizes_;   // every buffer alloc() handed out
-    std::map<size_t, std::vector<gpap::GpuMem>> spare_;   // freed buffers, by size class
-    int64_t held_ = 0;           // bytes this plug holds: the bounce and null buffers, and sizes_
-    int64_t onDevice_ = 0;       // deviceBytes()
+    std::unordered_map<gpap::GpuMem, size_t> sizes_;   // the buffers in use: bytes asked, at least 16
+    int64_t held_ = 0;           // deviceBytes(): the bounce and null buffers, and sizes_
     Traffic traffic_;
     std::unordered_map<std::string, std::vector<ParamBlock>> params_;   // per kernel, oldest first
 };

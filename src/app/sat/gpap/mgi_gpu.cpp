@@ -29,15 +29,6 @@ mgi::span<const T> one(const T &value) {
     return mgi::span<const T>(&value, 1);
 }
 
-// The size a buffer of `bytes` (at least 16) is allocated with: rounded up to a quarter of its
-// power of two, so buffers of near sizes share a class and are reused, at most 25% larger.
-size_t sizeClass(size_t bytes) {
-    size_t power = 16;
-    while (power <= bytes / 2) power *= 2;
-    const size_t step = std::max<size_t>(power / 4, 16);
-    return (bytes + step - 1) / step * step;
-}
-
 // MgiGpu::share's plug: every call goes to the MgiGpu, which it does not own.
 class SharedPlug final : public gpap::Gpu {
 public:
@@ -110,14 +101,12 @@ gpap_status MgiGpu::open(mgi::DeferredAPI &api, size_t memBytes, std::unique_ptr
 MgiGpu::MgiGpu(mgi::DeferredAPI &api, size_t memBytes, int64_t deviceMaxBuffer, mgi::Kernel kernel,
                mgi::Memory bounce, mgi::Memory nullBuffer)
     : api_(api), memBytes_(memBytes), deviceMaxBuffer_(deviceMaxBuffer), kernel_(kernel), bounce_(bounce), null_(nullBuffer),
-      held_((int64_t)kBounceBytes + 16), onDevice_((int64_t)kBounceBytes + 16) {}
+      held_((int64_t)kBounceBytes + 16) {}
 
 MgiGpu::~MgiGpu() {
     sync();
     for (auto &kv : params_)
         for (const ParamBlock &p : kv.second) free(p.mem);
-    for (auto &kv : spare_)
-        for (gpap::GpuMem m : kv.second) api_.freeObj(asMemory(m));
     api_.freeObj(bounce_);
     api_.freeObj(null_);
 }
@@ -155,28 +144,15 @@ gpap_status MgiGpu::alloc(size_t bytes, gpap::GpuMem *out) {
                         "(%lld bytes in use)", bytes, memBytes_, (long long)held_);
         return GPAP_ERR_MEMORY;
     }
-    size_t allocated = sizeClass(size);
-    if ((int64_t)allocated > maxBufferBytes()) allocated = size;
-    *out = 0;
-    for (auto it = spare_.lower_bound(allocated); it != spare_.end() && it->first <= 2 * allocated; ++it) {
-        if (it->second.empty()) continue;
-        *out = it->second.back();
-        it->second.pop_back();
-        allocated = it->first;
-        break;
+    const auto memories = api_.allocate(one(mgi::AllocationInfo::from(mgi::MemoryType::DeviceLocal, size)));
+    if (memories.size() != 1 || !memories[0]) {
+        LOG(V1_WARN, "[MgiGpu] allocating %zu bytes failed\n", size);
+        gpap::set_error("MGI: allocating %zu bytes failed", size);
+        *out = 0;
+        return GPAP_ERR_MEMORY;
     }
-    if (!*out) {
-        const auto memories =
-            api_.allocate(one(mgi::AllocationInfo::from(mgi::MemoryType::DeviceLocal, allocated)));
-        if (memories.size() != 1 || !memories[0]) {
-            LOG(V1_WARN, "[MgiGpu] allocating %zu bytes failed\n", allocated);
-            gpap::set_error("MGI: allocating %zu bytes failed", allocated);
-            return GPAP_ERR_MEMORY;
-        }
-        *out = (gpap::GpuMem)memories[0].internal;
-        onDevice_ += (int64_t)allocated;
-    }
-    sizes_[*out] = Buffer{size, allocated};
+    *out = (gpap::GpuMem)memories[0].internal;
+    sizes_[*out] = size;
     held_ += (int64_t)size;
     return GPAP_OK;
 }
@@ -184,11 +160,10 @@ gpap_status MgiGpu::alloc(size_t bytes, gpap::GpuMem *out) {
 void MgiGpu::free(gpap::GpuMem m) {
     const auto it = sizes_.find(m);
     if (it == sizes_.end()) return;
-    // Kept for reuse, not released (MGI cannot). A launch still queued that uses it runs before
-    // anything its next owner does: every launch waits for the previous one, every transfer for
-    // the last launch.
-    held_ -= (int64_t)it->second.bytes;
-    spare_[it->second.allocated].push_back(m);
+    // Released now: MGI queues a launch when run() is called, and OpenCL deletes a released buffer
+    // only after the commands queued with it have finished.
+    api_.freeObj(asMemory(m));
+    held_ -= (int64_t)it->second;
     sizes_.erase(it);
 }
 
@@ -309,11 +284,11 @@ gpap_status MgiGpu::paramBlock(const std::string &key, const std::vector<int64_t
 
 gpap_status MgiGpu::view(gpap::GpuMem src, size_t offset, gpap::GpuMem *out) {
     const auto it = sizes_.find(src);
-    if (it == sizes_.end() || offset >= it->second.bytes) {
+    if (it == sizes_.end() || offset >= it->second) {
         gpap::set_error("MGI plug: an argument offset of %zu is past its buffer", offset);
         return GPAP_ERR_ARG;
     }
-    const size_t bytes = it->second.bytes - offset;
+    const size_t bytes = it->second - offset;
     gpap::GpuMem v = 0;
     gpap_status st = alloc(bytes, &v);
     if (st != GPAP_OK) return st;

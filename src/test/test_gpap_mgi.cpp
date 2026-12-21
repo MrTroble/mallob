@@ -214,23 +214,6 @@ static void testMgiGpuBasics(mgi::DeferredAPI &api) {
     for (GpuMem b : fills) g->free(b);
     // and grows back by what was freed (O's 4 bytes were allocated as MgiGpu's 16-byte minimum)
     CHECK(g->memory(&m) == GPAP_OK && m.free - grantBefore == int64_t(2048 + n + 100 + 16 + 10 * 64));
-    // MGI cannot release a buffer, so the plug keeps a freed one and hands it out again for a
-    // buffer of its size: the device memory it holds does not grow.
-    const int64_t onDevice = g->deviceBytes();
-    GpuMem again = 0, third = 0;
-    CHECK(g->alloc(1024, &again) == GPAP_OK && (again == A || again == B));
-    CHECK(g->alloc(1000, &third) == GPAP_OK && (third == A || third == B) && third != again);
-    CHECK(g->deviceBytes() == onDevice);
-    CHECK(g->upload(third, a.data(), 1000) == GPAP_OK && down(*g, third, 0, 1000) == std::vector<int8_t>(a.begin(), a.begin() + 1000));
-    g->free(again);
-    g->free(third);
-    // A kept buffer serves a request of up to twice its size, so buffers of a size that changes
-    // from round to round are reused; a smaller request gets a buffer of its own.
-    GpuMem half = 0, small = 0;
-    CHECK(g->alloc(600, &half) == GPAP_OK && (half == A || half == B) && g->deviceBytes() == onDevice);
-    CHECK(g->alloc(400, &small) == GPAP_OK && small != A && small != B && g->deviceBytes() > onDevice);
-    g->free(half);
-    g->free(small);
     LOG(V2_INFO, "testMgiGpuBasics: ok\n");
 }
 
@@ -252,6 +235,49 @@ static void testMgiGpuBudgetIsHard(mgi::DeferredAPI &api) {
     CHECK(g->alloc(room, &b) == GPAP_OK && b != 0);
     g->free(b);
     LOG(V2_INFO, "testMgiGpuBudgetIsHard: ok\n");
+}
+
+// A freed buffer goes back to MGI: the device memory the plug holds is what is in use, so the budget
+// bounds it, also when each buffer is larger than the last (a formula that grows from round to round).
+// Freeing a buffer a queued launch may still read is no error, and the launch's result stays right.
+static void testMgiGpuFreeReturnsTheMemory(mgi::DeferredAPI &api) {
+    using gpap::buf; using gpap::i32; using gpap::GpuMem;
+    const size_t kMem = size_t(16) << 20;
+    const int64_t own = (int64_t)MgiGpu::kBounceBytes + 16;
+    std::unique_ptr<MgiGpu> g;
+    CHECK(MgiGpu::open(api, kMem, &g) == GPAP_OK);
+    CHECK(g->deviceBytes() == own);
+    GpuMem m = 0;
+    CHECK(g->alloc(1000, &m) == GPAP_OK && g->deviceBytes() == own + 1000);
+    g->free(m);
+    CHECK(g->deviceBytes() == own);
+    for (size_t mib = 1; mib <= 7; mib++) {
+        GpuMem b = 0;
+        CHECK(g->alloc(mib << 20, &b) == GPAP_OK && g->deviceBytes() == own + (int64_t)(mib << 20));
+        g->free(b);
+        CHECK(g->deviceBytes() == own);
+    }
+#ifdef MGI_API_OCL_HOST
+    // MGI itself lets go, not only the plug's count: the test holds its own reference to a buffer, so
+    // the buffer outlives free(), and once free() has released MGI's reference only the test's is left.
+    GpuMem mine = 0;
+    CHECK(g->alloc(1000, &mine) == GPAP_OK && clRetainMemObject((cl_mem)mine) == CL_SUCCESS);
+    g->free(mine);
+    cl_uint refs = 0;
+    CHECK(clGetMemObjectInfo((cl_mem)mine, CL_MEM_REFERENCE_COUNT, sizeof(refs), &refs, nullptr) == CL_SUCCESS);
+    CHECK(refs == 1);
+    clReleaseMemObject((cl_mem)mine);
+#endif
+    std::vector<int8_t> s(100);
+    for (int i = 0; i < 100; i++) s[i] = int8_t(i % 7);
+    GpuMem S = 0, O = 0;
+    int32_t sum = -1;
+    CHECK(g->alloc(100, &S) == GPAP_OK && g->alloc(4, &O) == GPAP_OK && g->upload(S, s.data(), 100) == GPAP_OK);
+    CHECK(g->run("sum_i8_to", 1, 1, {buf(S), i32(100), buf(O)}) == GPAP_OK);
+    g->free(S);
+    CHECK(g->download(&sum, O, 0, 4) == GPAP_OK && sum == 295);
+    g->free(O);
+    LOG(V2_INFO, "testMgiGpuFreeReturnsTheMemory: ok\n");
 }
 
 // The largest buffer the plug takes is the devices' own limit, as MGI reports it (OpenCL's largest
@@ -381,7 +407,7 @@ static void testMgiKnownAnswer(mgi::DeferredAPI &api) {
 }
 
 // Engines one after another on one MgiGpu (MgiGpu::share), as mallob's GPU clause interface runs
-// them: each finds the known answer, and a later one allocates nothing new on the device.
+// them: each finds the known answer, and a later one holds no more device memory than the one before.
 static void testSharedPlug(mgi::DeferredAPI &api) {
     std::unique_ptr<MgiGpu> g;
     CHECK(MgiGpu::open(api, size_t(1) << 30, &g) == GPAP_OK);
@@ -971,6 +997,7 @@ int main(int argc, char *argv[]) {
     mgi::DeferredAPI api = mgi::initMGI();
     testMgiGpuBasics(api);
     testMgiGpuBudgetIsHard(api);
+    testMgiGpuFreeReturnsTheMemory(api);
     testMgiGpuCountsTraffic(api);
     testMgiGpuWaitsWithoutSpinning(api);
     testMgiKnownAnswer(api);
