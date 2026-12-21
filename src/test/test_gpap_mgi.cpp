@@ -686,6 +686,9 @@ public:
     static StaticClauseStore<true> &postBuffer(GpuClauseInterface &g) { return g._post_buffer; }
     static void publish(GpuClauseInterface &g, std::vector<int> found) { g.publish(std::move(found)); }
     static GpapPublisher &publisher(GpuClauseInterface &g) { return g._publisher; }
+    static bool summaryDue(const GpuClauseInterface::GpapTotals &a, const GpuClauseInterface::GpapTotals &b) {
+        return GpuClauseInterface::gpapSummaryDue(a, b);
+    }
 };
 
 // ClauseSharingSession's friend (clause_sharing_session.hpp): one merge of the job tree's buffers.
@@ -1630,6 +1633,48 @@ static void testPublishingLosesNothingUnderExports(mgi::DeferredAPI &api) {
         pub.refusals());
 }
 
+// The counts behind the layer's summary lines: what came in, was taken and dropped at the input; what
+// GPAP found; what went to sharing and what sharing exported; the rounds' time, rows and traffic.
+static void testLayerCountsWhatGoesInAndOut(mgi::DeferredAPI &api) {
+    GpuClauseInterface g(api, gpapParams(true, 256, 5), false);   // at most 5 literals wait
+    g.insertOriginalClauses(kTinyPayload.data(), kTinyPayload.size());
+    InterfaceTestGpuClause::round(g);   // the engine; the fixpoint finds -6 and -1
+    shareThreeClauses(g);               // 7 literals: the oldest 2-literal clause is dropped
+    InterfaceTestGpuClause::round(g);
+    std::vector<int> buffer = g.retrieveClauseBufferToShare(1000);
+    const GpuClauseInterface::GpapTotals t = g.gpapTotals();
+    CHECK(t.input.clausesIn == 3 && t.input.clausesDropped == 1 && t.input.clausesTaken == 2);
+    CHECK(t.gpap.rounds == 1 && t.gpap.work.probe.units == 2 && t.gpap.work.probe.fixpoints == 1);
+    CHECK(t.toSharing == 2 && t.refused == 0 && t.dropped == 0 && t.exported == 2);
+    CHECK(t.roundSeconds > 0 && t.roundCpuSeconds > 0 && t.rows > 0 && t.traffic.launches > 0);
+    LOG(V2_INFO, "testLayerCountsWhatGoesInAndOut: ok\n");
+}
+
+// A summary line covers a span in which the rounds did something. Rounds that wait for clauses, or run
+// after GPAP gave up, get none, so the log does not fill with zeros every 10 s.
+static void testSummaryOnlyWhenTheRoundsDidSomething(mgi::DeferredAPI &api) {
+    using Totals = GpuClauseInterface::GpapTotals;
+    GpuClauseInterface g(api, gpapParams(true), false);
+    g.insertOriginalClauses(kTinyPayload.data(), kTinyPayload.size());
+    const Totals start = g.gpapTotals();
+    InterfaceTestGpuClause::round(g);   // the engine; the fixpoint finds -6 and -1
+    const Totals built = g.gpapTotals();
+    CHECK(InterfaceTestGpuClause::summaryDue(start, built));
+    InterfaceTestGpuClause::round(g);   // nothing came
+    const Totals idle = g.gpapTotals();
+    CHECK(!InterfaceTestGpuClause::summaryDue(built, idle));
+    shareTwoClauses(g);
+    InterfaceTestGpuClause::round(g);
+    const Totals took = g.gpapTotals();
+    CHECK(InterfaceTestGpuClause::summaryDue(idle, took));
+    InterfaceTestAlgoGPAP::failThenRound(InterfaceTestGpuClause::gpap(g));   // GPAP gives up
+    CHECK(InterfaceTestGpuClause::gpap(g).rows() == 0 && !InterfaceTestGpuClause::gpap(g).gpuPolls());
+    shareTwoClauses(g);
+    InterfaceTestGpuClause::round(g);
+    CHECK(!InterfaceTestGpuClause::summaryDue(took, g.gpapTotals()));
+    LOG(V2_INFO, "testSummaryOnlyWhenTheRoundsDidSomething: ok\n");
+}
+
 // Sharing's merge reads the GPU's clauses in place, so they must outlive it (freed memory holds junk in
 // this binary). Both of sharing's merges: the default and the priority-based one (-pbbm).
 static void testSharingMergesGpuClauses(mgi::DeferredAPI &api, bool priorityBased) {
@@ -1782,6 +1827,8 @@ int main(int argc, char *argv[]) {
     testGpapWorkNames(api);
     testABadWorkListEndsGpap(api);
     testEmptyWorkIsTheControl(api);
+    testLayerCountsWhatGoesInAndOut(api);
+    testSummaryOnlyWhenTheRoundsDidSomething(api);
     testSharingMergesGpuClauses(api, false);
     testSharingMergesGpuClauses(api, true);
     testGpapFailsOnce(api);

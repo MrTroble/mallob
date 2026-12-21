@@ -76,13 +76,6 @@ public:
     AlgoGPAP(mgi::DeferredAPI &mgiApi, bool enabled, size_t memBytes, const GpapOptions &options = {}) :
         AlgoGPAP(std::function<mgi::DeferredAPI &()>([&mgiApi]() -> mgi::DeferredAPI & { return mgiApi; }),
                  enabled, memBytes, options) {}
-    ~AlgoGPAP()
-    {
-        if (_stats.built)
-            LOG(V2_INFO, "[GPAP] %lld rounds took %lld shared clauses (%lld literals)\n", (long long) _stats.rounds,
-                (long long) _stats.sharedClauses, (long long) _stats.sharedLits);
-    }
-
     // Whether this build has GPAP.
     static constexpr bool built()
     {
@@ -102,8 +95,12 @@ public:
         return s;
     }
 #ifdef MALLOB_USE_GPAP
-    // What MGI moved for the engine so far, also once a failure closed it.
+    // What MGI moved for the engine so far, also once a failure closed it, and the rows its last call used (0
+    // without an engine).
     MgiGpu::Traffic traffic() const { return _engine.traffic(); }
+    int32_t rows() const { return _engine.rows(); }
+    // Whether the plug waits for the GPU by polling and sleeping, not spinning in the driver.
+    bool gpuPolls() const { return _engine.polls(); }
 #endif
 
     // The formula's clauses, zero-terminated. Only the first counts: the engine is built over it, and
