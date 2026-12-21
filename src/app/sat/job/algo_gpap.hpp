@@ -68,6 +68,9 @@ public:
         static std::atomic_bool warned{false};   // once per process, not once per job
         if (enabled && !built() && !warned.exchange(true))
             LOG(V1_WARN, "[GPAP] -gpap=1 needs a build with MALLOB_USE_GPAP=1: GPAP stays off\n");
+#ifdef MALLOB_USE_GPAP
+        if (_enabled && !_work.error().empty()) fail("reading -gpap-work", _work.error().c_str());
+#endif
     }
     // An API made elsewhere (tests).
     AlgoGPAP(mgi::DeferredAPI &mgiApi, bool enabled, size_t memBytes, const GpapOptions &options = {}) :
@@ -104,12 +107,12 @@ public:
 #endif
 
     // The formula's clauses, zero-terminated. Only the first counts: the engine is built over it, and
-    // a solver restart hands the same formula over again. GPAP gives up here when clauses carry
-    // IDs, for a proof or on-the-fly checking: the ones it finds would have none.
+    // a solver restart hands the same formula over again. Once GPAP gave up, none is kept. It gives up here when
+    // clauses carry IDs, for a proof or on-the-fly checking: the ones it finds would have none.
     void setFormula(std::vector<int> &&clauses)
     {
         auto lock = _mtx_formula.getLock();
-        if (_has_formula) return;
+        if (_has_formula || _gave_up) return;
         if (_enabled && ClauseMetadata::enabled()) {
             LOG(V1_WARN, "[GPAP] off for this job: its clauses carry IDs (proofs, on-the-fly checking), GPAP's would not\n");
             _gave_up = true;
@@ -203,6 +206,7 @@ private:
         LOG(V2_INFO, "[GPAP] engine of %lld clauses over %d variables built in %.2f s (MGI's API %.2f s); %lld MiB on the GPU\n",
             (long long) _stats.clauses, _stats.vars, _stats.buildSeconds, _stats.apiSeconds,
             (long long) (_stats.deviceBytes >> 20));
+        LOG(V2_INFO, "[GPAP] the rounds run %s\n", _work.describe().c_str());
         return GPAP_OK;
     }
 
@@ -248,6 +252,8 @@ private:
 #endif
         _stats.failed = true;
         _gave_up = true;
+        auto lock = _mtx_formula.getLock();
+        std::vector<int>().swap(_formula);   // the job goes on without GPAP: no copy of its formula
         return false;
     }
 };

@@ -4,6 +4,7 @@
 #include "app/app_message_subscription.hpp"
 #include "app/app_registry.hpp"
 #include "app/sat/data/model_string_compressor.hpp"
+#include "app/sat/gpap/gpap_options.hpp"
 #include "app/sat/job/sat_constants.h"
 #include "app/satwithpre/satwithpre_solver.hpp"
 #include "data/job_description.hpp"
@@ -34,6 +35,12 @@ void register_mallob_app_satwithpre() {
             vec.push_back({&params.savePreprocessingProofs,
                 "Preprocessing proof saving (-prepro-proofs) requires a proof directory (-proof-dir)."
             });
+        }
+        // GPAP's strategies, for the SAT jobs to come: a bad -gpap-work stops here, before preprocessing starts.
+        if (params.gpap()) {
+            std::string why;
+            if (!gpapWorkNames(params.gpapWork(), nullptr, &why))
+                vec.push_back({&params.gpapWork, why});
         }
         return vec.empty();
     };

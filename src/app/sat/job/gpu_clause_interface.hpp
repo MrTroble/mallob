@@ -118,6 +118,7 @@ public:
     static GpapOptions gpapOptions(const Parameters &params)
     {
         GpapOptions o;
+        o.work = params.gpapWork();
         o.probe.seconds = params.gpapProbeSeconds();
         return o;
     }

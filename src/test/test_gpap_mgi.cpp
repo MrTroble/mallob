@@ -629,6 +629,12 @@ public:
         const std::vector<int> none;
         a.runRound(mgi::span<const int>(none));
     }
+    // The names of its work's strategies, in order.
+    static std::vector<std::string> strategyNames(AlgoGPAP &a) {
+        std::vector<std::string> names;
+        for (const auto &s : a._work.strategies()) names.push_back(s->name());
+        return names;
+    }
     static void useStrategies(AlgoGPAP &a, std::vector<std::unique_ptr<GpapStrategy>> strategies) {
         a._work._order = std::move(strategies);
         a._work._probe = nullptr;
@@ -1019,6 +1025,7 @@ static void testGpapFailsOnce(mgi::DeferredAPI &api) {
         InterfaceTestGpuClause::round(g);
         const AlgoGPAP::Stats s = InterfaceTestGpuClause::gpap(g).stats();
         CHECK(asked == 1 && s.failed && !s.built && s.rounds == 0);
+        CHECK(!InterfaceTestAlgoGPAP::holdsFormula(InterfaceTestGpuClause::gpap(g)));
         shareTwoClauses(g);   // GPAP gave up: what sharing brings is not kept
         CHECK(InterfaceTestGpuClause::input(g).counts().clausesIn == 0);
     }
@@ -1414,6 +1421,72 @@ static void testRoundRunsTheStrategiesInOrder(mgi::DeferredAPI &api) {
     LOG(V2_INFO, "testRoundRunsTheStrategiesInOrder: ok\n");
 }
 
+// -gpap-work names the strategies a round runs, in order, comma-separated: each one GPAP knows, none twice, no
+// empty name; an empty list names none, and GpapOptions{} names probe, as the option does. Every name GPAP knows
+// makes its strategy.
+static void testGpapWorkNames(mgi::DeferredAPI &api) {
+    using Names = std::vector<std::string>;
+    Names names;
+    std::string why;
+    CHECK(gpapWorkNames("probe", &names, &why) && names == (Names{"probe"}));
+    CHECK(gpapWorkNames("", &names, &why) && names.empty());
+    CHECK(gpapWorkNames("probe", nullptr, &why));   // as the option checker asks: only whether it is one
+    const std::vector<std::pair<const char *, const char *>> bad = {
+        {"vivify", "vivify"}, {"probe,probe", "twice"}, {"probe,", "empty"}, {",probe", "empty"}, {" probe", " probe"}};
+    for (const auto &[list, said] : bad) {
+        why.clear();
+        CHECK(!gpapWorkNames(list, &names, &why) && why.find(said) != std::string::npos);
+    }
+    CHECK(GpapOptions().work == "probe" && !gpapStrategyNames().empty());
+    for (const std::string &name : gpapStrategyNames()) {
+        GpapOptions o;
+        o.work = name;
+        AlgoGPAP a(api, true, size_t(256) << 20, o);
+        CHECK(!a.stats().failed && InterfaceTestAlgoGPAP::strategyNames(a) == (Names{name}));
+    }
+    LOG(V2_INFO, "testGpapWorkNames: ok\n");
+}
+
+// A -gpap-work list that is not one (mallob's option checkers refuse it before any job starts) ends GPAP for a job
+// that gets it anyway: GPAP fails at once, keeps no copy of the formula, and makes no API. With GPAP off, the list
+// is not read.
+static void testABadWorkListEndsGpap(mgi::DeferredAPI &api) {
+    GpapOptions o;
+    o.work = "probe,vivify";
+    int made = 0;
+    AlgoGPAP a([&]() -> mgi::DeferredAPI & { made++; return api; }, true, size_t(256) << 20, o);
+    CHECK(a.stats().failed && !a.takesClauses());
+    a.setFormula(std::vector<int>(kTinyPayload));
+    CHECK(!InterfaceTestAlgoGPAP::holdsFormula(a));
+    const std::vector<int> none;
+    a.pushClausesToGpu(mgi::span<const int>(none));
+    CHECK(a.stats().failed && !a.stats().built && !a.takesClauses() && made == 0);
+    AlgoGPAP off(api, false, size_t(256) << 20, o);
+    CHECK(!off.stats().failed);
+    LOG(V2_INFO, "testABadWorkListEndsGpap: ok\n");
+}
+
+// -gpap-work= (empty) is the control: the engine is built and fed the shared units its root does not hold, and
+// nothing is searched or goes to sharing. With no strategy reading the root, a feed reads it after one that folded
+// units: in (-1 2) (-2 3) (4 5), once 1 is in, 2, 3 and 1 again are held, and only 1 is folded.
+static void testEmptyWorkIsTheControl(mgi::DeferredAPI &api) {
+    const std::vector<int> formula = {-1, 2, 0, -2, 3, 0, 4, 5, 0}, one = {1, 0}, held = {2, 0, 3, 0, 1, 0};
+    Parameters p = gpapParams(true);
+    p.gpapWork.set("");
+    GpuClauseInterface g(api, p, false);
+    g.insertOriginalClauses(formula.data(), formula.size());
+    InterfaceTestGpuClause::round(g);
+    g.insertClausesFromSharing(one.data(), one.size());
+    InterfaceTestGpuClause::round(g);
+    g.insertClausesFromSharing(held.data(), held.size());
+    InterfaceTestGpuClause::round(g);
+    const AlgoGPAP::Stats s = InterfaceTestGpuClause::gpap(g).stats();
+    CHECK(InterfaceTestAlgoGPAP::strategyNames(InterfaceTestGpuClause::gpap(g)).empty());
+    CHECK(s.built && !s.failed && s.rounds == 2 && s.unitsFolded == 1);
+    CHECK(s.work.probe.fixpoints == 0 && s.work.probe.units == 0 && exportedClauses(g, 1000).empty());
+    LOG(V2_INFO, "testEmptyWorkIsTheControl: ok\n");
+}
+
 // GPAP's found box keeps each clause once, whatever the order of its literals, and hands over what came since
 // the last take, each clause's literals ascending.
 static void testFoundKeepsEachClauseOnce() {
@@ -1568,6 +1641,9 @@ int main(int argc, char *argv[]) {
     testEngineVersionMoves(api);
     testRoundRunsTheStrategiesInOrder(api);
     testFoundKeepsEachClauseOnce();
+    testGpapWorkNames(api);
+    testABadWorkListEndsGpap(api);
+    testEmptyWorkIsTheControl(api);
     testSharingMergesGpuClauses(api, false);
     testSharingMergesGpuClauses(api, true);
     testGpapFailsOnce(api);

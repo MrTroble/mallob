@@ -4,6 +4,7 @@
 #include "app/app_message_subscription.hpp"
 #include "app/app_registry.hpp"
 #include "app/sat/data/model_string_compressor.hpp"
+#include "app/sat/gpap/gpap_options.hpp"
 #include "app/sat/proof/incremental_trusted_parser_store.hpp"
 #include "app/sat/proof/trusted/trusted_utils.hpp"
 #include "data/job_processing_statistics.hpp"
@@ -67,6 +68,13 @@ void register_mallob_app_sat() {
                 "[ERROR] Mallob does not support proof writing (-proof / -palrup) "
                 "and on-the-fly checking at the same time.\n"
             });
+        }
+
+        // GPAP's strategies: a bad -gpap-work stops here, before any job starts.
+        if (params.gpap()) {
+            std::string why;
+            if (!gpapWorkNames(params.gpapWork(), nullptr, &why))
+                vec.push_back({&params.gpapWork, why});
         }
 
         return vec.empty(); // all good?

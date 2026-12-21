@@ -66,11 +66,17 @@ public:
     // Feeds the engine a round's shared clauses (zero-terminated): the units among them that the root does not
     // hold go into the root at once (no upload), each once; *folded says how many. A unit counts only if its
     // variable is one of the formula's (GPAP refuses any other; sharing also brings clauses of later revisions).
-    // Once the root conflicts, nothing more goes in.
+    // A feed after one that folded units reads the root first when no strategy read it since (none is listed), so
+    // that it folds no unit the root holds, implied ones included. Once the root conflicts, nothing more goes in.
     gpap_status feed(mgi::span<const int> clauses, int64_t *folded, const char *&step)
     {
         *folded = 0;
         if (!_e || _unsat) return GPAP_OK;
+        if (_fed) {
+            step = "reading the engine's root";
+            const gpap_status st = readRoot();
+            if (st != GPAP_OK) return st;
+        }
         step = "reading the shared units";
         const int n = gpap_engine_num_vars(_e);
         std::vector<int32_t> units;
@@ -91,6 +97,7 @@ public:
         const gpap_status st = gpap_assume_units(_e, units.data(), (int32_t) units.size());
         if (st != GPAP_OK) return st;
         *folded = (int64_t) units.size();
+        _fed = true;
         if (gpap_engine_flush_conflict(_e)) _unsat = true;
         return GPAP_OK;
     }
@@ -109,6 +116,7 @@ public:
         if (set > _root_set) _version++;
         _root.swap(root);
         _root_set = set;
+        _fed = false;   // the root holds what was fed
         return GPAP_OK;
     }
     // Whether the root, as last read, sets the literal true.
@@ -153,6 +161,7 @@ private:
     MgiGpu::Traffic _traffic;   // what MGI moved, kept when the plug closes
     std::vector<int8_t> _root;  // as last read: 2(v-1) set when v is true, 2(v-1)+1 when -v is
     int64_t _root_set = 0;      // the entries _root sets
+    bool _fed = false;          // a feed folded units since the last root read
     bool _unsat = false;
     int64_t _version = 0;
 };
