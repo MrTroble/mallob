@@ -607,7 +607,8 @@ static void compareSpeed(mgi::DeferredAPI &api, const std::string &dir) {
                 "create: engine creation, MGI's includes compiling bcp.cl\n", reps);
 }
 
-// AlgoGPAP's friend (algo_gpap.hpp): the shared literals the next round would take.
+// AlgoGPAP's friend (algo_gpap.hpp): the formula it holds, its probing's options, its engine's root, one round
+// after a failure, and test strategies in place of its work's.
 class InterfaceTestAlgoGPAP {
 public:
     // A copy of the formula outside the engine (GpapEngine::build frees GPAP's own copy once it built).
@@ -615,6 +616,57 @@ public:
         auto lock = a._mtx_formula.getLock();
         return !a._formula.empty();
     }
+    static const GpapProbe::Options &probeOptions(AlgoGPAP &a) {
+        CHECK(a._work.probe() != nullptr);
+        return a._work.probe()->options();
+    }
+    static GpapEngine &engine(AlgoGPAP &a) { return a._engine; }
+    // The engine's root conflicts: the formula is unsatisfiable.
+    static bool unsat(AlgoGPAP &a) { return a._engine.unsat(); }
+    // What a round is left with when a step before its strategies fails: GPAP closed, then the strategies' turn.
+    static void failThenRound(AlgoGPAP &a) {
+        a.fail("a step of this round", "a failure the test makes");
+        const std::vector<int> none;
+        a.runRound(mgi::span<const int>(none));
+    }
+    static void useStrategies(AlgoGPAP &a, std::vector<std::unique_ptr<GpapStrategy>> strategies) {
+        a._work._order = std::move(strategies);
+        a._work._probe = nullptr;
+    }
+};
+
+// A test strategy: it is due as told, notes each run in `runs` and the shared clauses' literals and zeros it saw
+// (sharedSeen), and then fails, throws, marks the engine's root in conflict, stops the job, or does nothing.
+class TestStrategy final : public GpapStrategy {
+public:
+    enum Act { kNothing, kFail, kThrow, kUnsat, kStop };
+    TestStrategy(const char *name, std::vector<std::string> &runs, bool due = true, Act act = kNothing,
+                 AlgoGPAP *algo = nullptr) : _name(name), _runs(runs), _due(due), _act(act), _algo(algo) {}
+    const char *name() const override { return _name; }
+    const char *task() const override { return "testing"; }
+    bool due(const GpapRound &) const override { return _due; }
+    gpap_status run(GpapRound &round, const char *&step) override {
+        _runs.push_back(_name);
+        sharedSeen = round.shared.size();
+        switch (_act) {
+        case kFail:
+            step = "a test step";
+            gpap::set_error("a failure the test makes");
+            return GPAP_ERR_ARG;
+        case kThrow: throw std::runtime_error("an exception the test throws");
+        case kUnsat: round.engine.markUnsat(); return GPAP_OK;
+        case kStop: _algo->requestStop(); return GPAP_OK;
+        default: return GPAP_OK;
+        }
+    }
+    size_t sharedSeen = 0;
+
+private:
+    const char *_name;
+    std::vector<std::string> &_runs;
+    const bool _due;
+    const Act _act;
+    AlgoGPAP *_algo;
 };
 
 // GpuClauseInterface's friend (gpu_clause_interface.hpp): the GPU's input, one round, its GPAP, and its
@@ -890,6 +942,57 @@ static void testGpapBuildsEngineOnce(mgi::DeferredAPI &api) {
     LOG(V2_INFO, "testGpapBuildsEngineOnce: ok\n");
 }
 
+// The tiny formula (kTinyExpected) as a job's payload.
+static const std::vector<int> kTinyPayload = {-1, 2, 0, -1, 3, 0, -2, -3, 0, -4, -5, 6, 0, -6, 7, 0, -6, -7, 0};
+
+// What sharing's export of the interface's post-buffer holds, with `limit` literals of room, sorted.
+static std::vector<std::vector<int>> exportedClauses(GpuClauseInterface &g, int limit) {
+    std::vector<int> buffer = g.retrieveClauseBufferToShare(limit);
+    BufferReader reader = InterfaceTestGpuClause::postBuffer(g).getBufferReader(buffer.data(), buffer.size());
+    std::vector<std::vector<int>> clauses;
+    for (Mallob::Clause c = reader.getNextIncomingClause(); c.begin; c = reader.getNextIncomingClause()) {
+        const int *lits = c.begin;
+        clauses.emplace_back(lits, lits + c.size);
+    }
+    std::sort(clauses.begin(), clauses.end());
+    return clauses;
+}
+
+// -gpap=1 probes for failed literals: the first round builds the engine and runs the failed-literal
+// fixpoint, and the negations of the literals that fail come out as units, once. A later round runs
+// nothing while the root gains nothing.
+static void testGpapFindsFailedLiterals(mgi::DeferredAPI &api) {
+    using Clauses = std::vector<std::vector<int>>;
+    AlgoGPAP a(api, true, size_t(256) << 20);
+    a.setFormula(std::vector<int>(kTinyPayload));
+    const std::vector<int> none, shared = {2, -3, 0, -4, 5, 2, 0};
+    a.pushClausesToGpu(mgi::span<const int>(none));
+    CHECK(sortedClauses(a.pullResolveFromGPU()) == (Clauses{{-6}, {-1}}));
+    AlgoGPAP::Stats s = a.stats();
+    CHECK(s.work.probe.units == 2 && s.work.probe.fixpoints == 1 && s.work.probe.fixpointDone);
+    CHECK(s.work.probe.fixpointProbes > 0 && s.work.probe.implications > 0);
+    CHECK(s.work.probe.fixpointSeconds > 0 && s.work.probe.fixpointCuts == 0);
+    a.pushClausesToGpu(mgi::span<const int>(shared));   // no unit among them: the root gains nothing
+    CHECK(a.pullResolveFromGPU().empty());
+    s = a.stats();
+    CHECK(s.rounds == 1 && s.work.probe.units == 2 && s.work.probe.fixpoints == 1 && s.unitsFolded == 0);
+    LOG(V2_INFO, "testGpapFindsFailedLiterals: ok\n");
+}
+
+// The units GPAP finds reach sharing: the round that found them hands them to the post-buffer, and
+// sharing's export of that buffer holds them.
+static void testUnitsReachSharing(mgi::DeferredAPI &api) {
+    using Clauses = std::vector<std::vector<int>>;
+    GpuClauseInterface g(api, gpapParams(true), false);
+    g.insertOriginalClauses(kTinyPayload.data(), kTinyPayload.size());
+    InterfaceTestGpuClause::round(g);   // the engine and the fixpoint
+    CHECK(exportedClauses(g, 1000) == (Clauses{{-6}, {-1}}));
+    shareTwoClauses(g);                 // (1 2) (-2 3 4): no unit
+    InterfaceTestGpuClause::round(g);
+    CHECK(exportedClauses(g, 1000).empty());
+    LOG(V2_INFO, "testUnitsReachSharing: ok\n");
+}
+
 // 120,000 distinct clauses of 3 literals over 3,009 variables: 1.4 MB of literals.
 static std::vector<int> bigPayload() {
     std::vector<int> payload;
@@ -1080,6 +1183,248 @@ static void testRoundInputCapIsAnOption(mgi::DeferredAPI &api) {
     LOG(V2_INFO, "testRoundInputCapIsAnOption: ok\n");
 }
 
+// A round folds the shared units the engine's root does not hold into it, and the fixpoint runs again
+// after. In (-1 -2 3) (-1 -2 -3) no literal fails until 1 is set; then 2 does, and (-2) comes out. Units
+// the root already holds, here 1 and GPAP's own (-2) back from sharing, run nothing.
+static void testFixpointRunsAgainWhenTheRootGains(mgi::DeferredAPI &api) {
+    using Clauses = std::vector<std::vector<int>>;
+    const std::vector<int> formula = {-1, -2, 3, 0, -1, -2, -3, 0}, unit = {1, 0}, again = {1, 0, -2, 0, 2, 3, 0};
+    GpuClauseInterface g(api, gpapParams(true), false);
+    g.insertOriginalClauses(formula.data(), formula.size());
+    InterfaceTestGpuClause::round(g);
+    AlgoGPAP::Stats s = InterfaceTestGpuClause::gpap(g).stats();
+    CHECK(s.built && s.work.probe.fixpoints == 1 && s.work.probe.units == 0);
+    g.insertClausesFromSharing(unit.data(), unit.size());
+    InterfaceTestGpuClause::round(g);
+    s = InterfaceTestGpuClause::gpap(g).stats();
+    CHECK(s.work.probe.fixpoints == 2 && s.work.probe.units == 1 && s.unitsFolded == 1);
+    g.insertClausesFromSharing(again.data(), again.size());
+    InterfaceTestGpuClause::round(g);
+    s = InterfaceTestGpuClause::gpap(g).stats();
+    CHECK(s.work.probe.fixpoints == 2 && s.work.probe.units == 1 && s.unitsFolded == 1);
+    CHECK(exportedClauses(g, 1000) == (Clauses{{-2}}));
+    LOG(V2_INFO, "testFixpointRunsAgainWhenTheRootGains: ok\n");
+}
+
+// The first round, which builds the engine, already knows the formula's root: in (1) (-1 2) (3 4 5) the root
+// holds 1 and 2, so of the shared units 2 and 3 only 3 is folded.
+static void testFirstRoundFoldsOnlyUnitsTheFormulaLeavesFree(mgi::DeferredAPI &api) {
+    const std::vector<int> formula = {1, 0, -1, 2, 0, 3, 4, 5, 0}, shared = {2, 0, 3, 0};
+    AlgoGPAP a(api, true, size_t(256) << 20);
+    a.setFormula(std::vector<int>(formula));
+    a.pushClausesToGpu(mgi::span<const int>(shared));
+    const AlgoGPAP::Stats s = a.stats();
+    CHECK(s.built && !s.failed && s.unitsFolded == 1);
+    LOG(V2_INFO, "testFirstRoundFoldsOnlyUnitsTheFormulaLeavesFree: ok\n");
+}
+
+// A shared unit whose negation the root holds is folded: its conflict shows the formula unsatisfiable. After
+// that nothing more is folded or costs GPU work. In (-1 -2 3) (-1 -2 -3), 1 makes the fixpoint find (-2), and
+// then the shared unit 2 conflicts.
+static void testAUnitAgainstTheRootEndsTheFolding(mgi::DeferredAPI &api) {
+    const std::vector<int> formula = {-1, -2, 3, 0, -1, -2, -3, 0}, none, one = {1, 0}, two = {2, 0}, three = {3, 0};
+    AlgoGPAP a(api, true, size_t(256) << 20);
+    a.setFormula(std::vector<int>(formula));
+    a.pushClausesToGpu(mgi::span<const int>(none));   // the engine and the fixpoint
+    a.pushClausesToGpu(mgi::span<const int>(one));
+    CHECK(a.stats().work.probe.units == 1 && !InterfaceTestAlgoGPAP::unsat(a));
+    a.pushClausesToGpu(mgi::span<const int>(two));
+    CHECK(a.stats().unitsFolded == 2 && !a.stats().failed && InterfaceTestAlgoGPAP::unsat(a));
+    const int64_t launches = a.traffic().launches;
+    a.pushClausesToGpu(mgi::span<const int>(three));
+    CHECK(a.stats().unitsFolded == 2 && a.traffic().launches == launches);
+    LOG(V2_INFO, "testAUnitAgainstTheRootEndsTheFolding: ok\n");
+}
+
+// Only new units are folded, each once: a unit shared twice in one round goes in once, and a round whose
+// units the root already holds folds and counts none and costs no GPU work. In (-1 -2 3) (-1 -2 -3), the
+// unit 1 makes the fixpoint find (-2).
+static void testOnlyNewSharedUnitsAreFolded(mgi::DeferredAPI &api) {
+    const std::vector<int> formula = {-1, -2, 3, 0, -1, -2, -3, 0}, twice = {1, 0, 1, 0}, held = {1, 0, -2, 0};
+    GpuClauseInterface g(api, gpapParams(true), false);
+    g.insertOriginalClauses(formula.data(), formula.size());
+    InterfaceTestGpuClause::round(g);   // the engine and the fixpoint
+    g.insertClausesFromSharing(twice.data(), twice.size());
+    InterfaceTestGpuClause::round(g);
+    AlgoGPAP::Stats s = InterfaceTestGpuClause::gpap(g).stats();
+    CHECK(s.unitsFolded == 1 && s.work.probe.fixpoints == 2 && s.work.probe.units == 1);
+    const int64_t launches = InterfaceTestGpuClause::gpap(g).traffic().launches;
+    g.insertClausesFromSharing(held.data(), held.size());
+    InterfaceTestGpuClause::round(g);
+    s = InterfaceTestGpuClause::gpap(g).stats();
+    CHECK(s.unitsFolded == 1 && s.work.probe.fixpoints == 2 && s.rounds == 2);
+    CHECK(InterfaceTestGpuClause::gpap(g).traffic().launches == launches);
+    LOG(V2_INFO, "testOnlyNewSharedUnitsAreFolded: ok\n");
+}
+
+// A shared unit over a variable the formula does not have (sharing also brings clauses of later revisions) is
+// left out: GPAP would refuse the whole fold. In (-1 -2 3) (-1 -2 -3), of the units 4, -5 and 1 only 1 is
+// folded, and the fixpoint runs again once and finds (-2).
+static void testSharedUnitsOverOtherVariablesAreLeftOut(mgi::DeferredAPI &api) {
+    const std::vector<int> formula = {-1, -2, 3, 0, -1, -2, -3, 0}, none, shared = {4, 0, -5, 0, 1, 0};
+    AlgoGPAP a(api, true, size_t(256) << 20);
+    a.setFormula(std::vector<int>(formula));
+    a.pushClausesToGpu(mgi::span<const int>(none));
+    a.pushClausesToGpu(mgi::span<const int>(shared));
+    const AlgoGPAP::Stats s = a.stats();
+    CHECK(!s.failed && s.unitsFolded == 1 && s.work.probe.fixpoints == 2 && s.work.probe.units == 1);
+    LOG(V2_INFO, "testSharedUnitsOverOtherVariablesAreLeftOut: ok\n");
+}
+
+// -gpap-probe-seconds reaches failed-literal probing: 10 s a call unless the option says otherwise.
+static void testProbeSecondsIsAnOption(mgi::DeferredAPI &api) {
+    Parameters p = gpapParams(true);
+    {
+        GpuClauseInterface g(api, p, false);
+        CHECK(InterfaceTestAlgoGPAP::probeOptions(InterfaceTestGpuClause::gpap(g)).seconds == 10);
+    }
+    p.gpapProbeSeconds.set(2);
+    GpuClauseInterface g(api, p, false);
+    CHECK(InterfaceTestAlgoGPAP::probeOptions(InterfaceTestGpuClause::gpap(g)).seconds == 2);
+    LOG(V2_INFO, "testProbeSecondsIsAnOption: ok\n");
+}
+
+// A failed-literal fixpoint that its budget cut goes on in the next rounds while each cut call still finds a
+// unit, and stops after one that finds none (here a budget of 4 probes a call stands in for the seconds). In
+// (-i a_i) (-i -a_i), i = 1..6, each literal i fails. With the default budget, or none (0 s), one call finds
+// all six.
+static void testFixpointGoesOnAfterACut(mgi::DeferredAPI &api) {
+    std::vector<int> formula;
+    for (int i = 1; i <= 6; i++) formula.insert(formula.end(), {-i, 6 + i, 0, -i, -(6 + i), 0});
+    const std::vector<int> none;
+    {
+        GpapOptions o;
+        o.probe.probes = 4;
+        AlgoGPAP a(api, true, size_t(256) << 20, o);
+        a.setFormula(std::vector<int>(formula));
+        int64_t units = 0, calls = 0;
+        int idle = 0;   // rounds in a row without a fixpoint call
+        for (int r = 0; r < 12; r++) {
+            a.pushClausesToGpu(mgi::span<const int>(none));
+            const GpapProbe::Stats p = a.stats().work.probe;
+            CHECK(p.units >= units && p.fixpoints >= calls);
+            idle = p.fixpoints == calls ? idle + 1 : 0;
+            units = p.units;
+            calls = p.fixpoints;
+        }
+        const GpapProbe::Stats p = a.stats().work.probe;
+        CHECK(p.units == 6 && p.fixpoints > 1 && p.fixpointCuts == p.fixpoints && !p.fixpointDone && idle >= 2);
+    }
+    for (double seconds : {10.0, 0.0}) {
+        GpapOptions o;
+        o.probe.seconds = seconds;
+        AlgoGPAP whole(api, true, size_t(256) << 20, o);
+        whole.setFormula(std::vector<int>(formula));
+        whole.pushClausesToGpu(mgi::span<const int>(none));
+        whole.pushClausesToGpu(mgi::span<const int>(none));
+        const GpapProbe::Stats p = whole.stats().work.probe;
+        CHECK(p.units == 6 && p.fixpoints == 1 && p.fixpointCuts == 0 && p.fixpointDone);
+    }
+    LOG(V2_INFO, "testFixpointGoesOnAfterACut: ok\n");
+}
+
+// A fixpoint call that ends because the units it folded conflict (the formula is unsatisfiable) was not cut by
+// its budget. In (1 2) (1 -2) (-1 3) (-1 -3), -1 fails, and the unit 1 then sets 3 against (-1 -3).
+static void testAnUnsatFixpointIsNotACut(mgi::DeferredAPI &api) {
+    const std::vector<int> formula = {1, 2, 0, 1, -2, 0, -1, 3, 0, -1, -3, 0}, none;
+    AlgoGPAP a(api, true, size_t(256) << 20);
+    a.setFormula(std::vector<int>(formula));
+    for (int r = 0; r < 3; r++) a.pushClausesToGpu(mgi::span<const int>(none));
+    const GpapProbe::Stats p = a.stats().work.probe;
+    CHECK(p.fixpoints == 1 && p.fixpointCuts == 0);
+    LOG(V2_INFO, "testAnUnsatFixpointIsNotACut: ok\n");
+}
+
+// A step of a round that fails (folding the shared units, say) closes GPAP for the job, and the round's
+// strategies then do nothing: they must not reach the engine and the plug that closing freed. What MGI moved
+// stays readable.
+static void testRoundStopsAfterAFailedStep(mgi::DeferredAPI &api) {
+    AlgoGPAP a(api, true, size_t(256) << 20);
+    a.setFormula(std::vector<int>(kTinyPayload));
+    const std::vector<int> none;
+    a.pushClausesToGpu(mgi::span<const int>(none));   // the engine and the fixpoint
+    int64_t folded = 0;
+    const char *step = nullptr;
+    const std::vector<int> four = {4, 0};
+    CHECK(InterfaceTestAlgoGPAP::engine(a).feed(mgi::span<const int>(four), &folded, step) == GPAP_OK && folded == 1);
+    const int64_t launches = a.traffic().launches;   // the root gained 4: probing is due again
+    CHECK(launches > 0);
+    InterfaceTestAlgoGPAP::failThenRound(a);
+    const AlgoGPAP::Stats s = a.stats();
+    CHECK(s.failed && s.work.probe.fixpoints == 1 && a.traffic().launches == launches);
+    LOG(V2_INFO, "testRoundStopsAfterAFailedStep: ok\n");
+}
+
+// The engine's version moves whenever the engine grows stronger: a feed that folds a unit the root does not hold,
+// and a root read that finds more literals set than the last one. A feed of held units, or a read that finds the
+// same root, leaves it. In (-1 2) (-2 3) (4 5) the root starts empty, and 1 sets 2 and 3.
+static void testEngineVersionMoves(mgi::DeferredAPI &api) {
+    GpapEngine e;
+    const char *step = nullptr;
+    CHECK(e.build(api, size_t(256) << 20, std::vector<int>{-1, 2, 0, -2, 3, 0, 4, 5, 0}, step) == GPAP_OK);
+    const int64_t v0 = e.version();
+    CHECK(e.rootSet() == 0);
+    int64_t folded = 0;
+    const std::vector<int> one = {1, 0};
+    CHECK(e.feed(mgi::span<const int>(one), &folded, step) == GPAP_OK && folded == 1 && e.version() == v0 + 1);
+    CHECK(e.readRoot() == GPAP_OK && e.rootSet() == 3 && e.version() == v0 + 2);
+    CHECK(e.readRoot() == GPAP_OK && e.version() == v0 + 2);
+    CHECK(e.feed(mgi::span<const int>(one), &folded, step) == GPAP_OK && folded == 0 && e.version() == v0 + 2);
+    LOG(V2_INFO, "testEngineVersionMoves: ok\n");
+}
+
+// A round runs the strategies of its work in their order, each one that is due, and none once GPAP closed. It
+// stops after one that fails or throws (GPAP then fails for the job), finds the root in conflict, or sees the job
+// stop: no strategy after it runs, in that round or later.
+static void testRoundRunsTheStrategiesInOrder(mgi::DeferredAPI &api) {
+    using Runs = std::vector<std::string>;
+    const std::vector<int> none;
+    {
+        Runs runs;
+        AlgoGPAP a(api, true, size_t(256) << 20);
+        a.setFormula(std::vector<int>(kTinyPayload));
+        std::vector<std::unique_ptr<GpapStrategy>> work;
+        work.push_back(std::make_unique<TestStrategy>("a", runs));
+        work.push_back(std::make_unique<TestStrategy>("b", runs, false));
+        work.push_back(std::make_unique<TestStrategy>("c", runs));
+        const TestStrategy *first = static_cast<const TestStrategy *>(work.front().get());
+        InterfaceTestAlgoGPAP::useStrategies(a, std::move(work));
+        a.pushClausesToGpu(mgi::span<const int>(none));
+        a.pushClausesToGpu(mgi::span<const int>(none));
+        CHECK(runs == (Runs{"a", "c", "a", "c"}) && !a.stats().failed && first->sharedSeen == 0);
+        const std::vector<int> shared = {2, -3, 0};
+        a.pushClausesToGpu(mgi::span<const int>(shared));
+        CHECK(runs.size() == 6 && first->sharedSeen == 3);
+        InterfaceTestAlgoGPAP::failThenRound(a);
+        CHECK(runs.size() == 6 && a.stats().failed);
+    }
+    for (TestStrategy::Act act : {TestStrategy::kFail, TestStrategy::kThrow, TestStrategy::kUnsat, TestStrategy::kStop}) {
+        Runs runs;
+        AlgoGPAP a(api, true, size_t(256) << 20);
+        a.setFormula(std::vector<int>(kTinyPayload));
+        std::vector<std::unique_ptr<GpapStrategy>> work;
+        work.push_back(std::make_unique<TestStrategy>("first", runs, true, act, &a));
+        work.push_back(std::make_unique<TestStrategy>("second", runs));
+        InterfaceTestAlgoGPAP::useStrategies(a, std::move(work));
+        a.pushClausesToGpu(mgi::span<const int>(none));
+        a.pushClausesToGpu(mgi::span<const int>(none));
+        const bool fails = act == TestStrategy::kFail || act == TestStrategy::kThrow;
+        CHECK(runs == (Runs{"first"}) && a.stats().failed == fails);
+    }
+    LOG(V2_INFO, "testRoundRunsTheStrategiesInOrder: ok\n");
+}
+
+// GPAP's found box keeps each clause once, whatever the order of its literals, and hands over what came since
+// the last take, each clause's literals ascending.
+static void testFoundKeepsEachClauseOnce() {
+    GpapFound f;
+    const int unit = -6, ab[] = {3, -2}, ba[] = {-2, 3};
+    CHECK(f.add(&unit, 1) && f.add(ab, 2) && !f.add(&unit, 1) && !f.add(ba, 2));
+    CHECK(f.take() == (std::vector<int>{-6, 0, -2, 3, 0}) && f.take().empty());
+    CHECK(!f.add(ba, 2));   // found before the last take: still found
+    LOG(V2_INFO, "testFoundKeepsEachClauseOnce: ok\n");
+}
+
 // Sharing's merge reads the GPU's clauses in place, so they must outlive it (freed memory holds junk in
 // this binary). Both of sharing's merges: the default and the priority-based one (-pbbm).
 static void testSharingMergesGpuClauses(mgi::DeferredAPI &api, bool priorityBased) {
@@ -1159,6 +1504,21 @@ static void testInterfaceInUseOnlyWithGpap(mgi::DeferredAPI &api) {
     LOG(V2_INFO, "testInterfaceInUseOnlyWithGpap: ok\n");
 }
 
+// Under proof production or on-the-fly checking GPAP does nothing: clauses carry IDs then, and the ones it finds
+// would have none. It makes no API and keeps neither the formula nor shared clauses. The last test: the IDs, once
+// on, stay on for the process.
+static void testNothingRunsWhenClausesCarryIds(mgi::DeferredAPI &api) {
+    ClauseMetadata::enableClauseIds();
+    int made = 0;
+    GpuClauseInterface g([&]() -> mgi::DeferredAPI & { made++; return api; }, gpapParams(true), false);
+    g.insertOriginalClauses(kTinyPayload.data(), kTinyPayload.size());
+    AlgoGPAP &a = InterfaceTestGpuClause::gpap(g);
+    CHECK(!a.takesClauses() && !InterfaceTestAlgoGPAP::holdsFormula(a));
+    InterfaceTestGpuClause::round(g);
+    CHECK(made == 0 && !a.stats().built && !a.stats().failed && a.pullResolveFromGPU().empty());
+    LOG(V2_INFO, "testNothingRunsWhenClausesCarryIds: ok\n");
+}
+
 int main(int argc, char *argv[]) {
     MyMpi::init();
     Timer::init();
@@ -1194,6 +1554,20 @@ int main(int argc, char *argv[]) {
     testRoundInputCapIsAnOption(api);
     testGpapRoundsRunBackToBack(api);
     testRoundsRestWhileTheJobIsSuspended(api);
+    testGpapFindsFailedLiterals(api);
+    testUnitsReachSharing(api);
+    testFirstRoundFoldsOnlyUnitsTheFormulaLeavesFree(api);
+    testAUnitAgainstTheRootEndsTheFolding(api);
+    testOnlyNewSharedUnitsAreFolded(api);
+    testSharedUnitsOverOtherVariablesAreLeftOut(api);
+    testFixpointRunsAgainWhenTheRootGains(api);
+    testProbeSecondsIsAnOption(api);
+    testFixpointGoesOnAfterACut(api);
+    testAnUnsatFixpointIsNotACut(api);
+    testRoundStopsAfterAFailedStep(api);
+    testEngineVersionMoves(api);
+    testRoundRunsTheStrategiesInOrder(api);
+    testFoundKeepsEachClauseOnce();
     testSharingMergesGpuClauses(api, false);
     testSharingMergesGpuClauses(api, true);
     testGpapFailsOnce(api);
@@ -1221,6 +1595,7 @@ int main(int argc, char *argv[]) {
 
     // Last: it takes 1.25 GiB on the device, more than all the tests above together.
     testMgiGpuTakesTheDevicesLargestBuffer(api);
+    testNothingRunsWhenClausesCarryIds(api);
     LOG(V2_INFO, "test_gpap_mgi: all tests passed\n");
     if (compare) compareSpeed(api, dir);
     MPI_Finalize();

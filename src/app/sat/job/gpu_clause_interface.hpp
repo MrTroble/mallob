@@ -60,7 +60,7 @@ public:
         _rebar(_mgi_api, params.verifyGPUResolvents()),
 #endif
         _gpap([this]() -> mgi::DeferredAPI & { return _api_source.get(); }, params.gpap(),
-              size_t(params.gpapMem()) << 20),
+              size_t(params.gpapMem()) << 20, gpapOptions(params)),
         _round_input(size_t(params.gpapInputLits()))
     {
         this->_useBackgroundThreads = useBackgroundThreads;
@@ -114,6 +114,13 @@ public:
 #endif
     }
 
+    // AlgoGPAP's options from mallob's.
+    static GpapOptions gpapOptions(const Parameters &params)
+    {
+        GpapOptions o;
+        o.probe.seconds = params.gpapProbeSeconds();
+        return o;
+    }
     // Called from MPI (sharing) side: the formula's serialized payload (compressed with -cf).
     // GPAP's engine holds the formula; ReBaR takes it with the shared clauses.
     void insertOriginalClauses(const int *begin, size_t size, bool compressed = false)
@@ -225,7 +232,8 @@ private:
 
 #ifdef MALLOB_USE_GPAP
     // GPAP's rounds, back to back on one thread: each takes what sharing brought since the last one and
-    // hands it to GPAP. With nothing new to take, or while the job is suspended, it looks again 10 ms later.
+    // runs its GPU work (which blocks for at most its budget), and what it found goes to the post-buffer at
+    // once. With nothing new to take, or while the job is suspended, it looks again 10 ms later.
     void runGpapRounds()
     {
         while (!_terminate)
@@ -252,13 +260,15 @@ private:
         for (int i = 0; i < 100 && !_terminate; i++)
             usleep(10 * 1000);
     }
-    // One round. GPAP: the clauses since the last round to GPAP; false if no clause came.
+    // One round. GPAP: the clauses since the last round to the GPU, and what it found to the post-buffer;
+    // false if no clause came.
     // ReBaR: a page of cohesive clauses from the pre-buffer to the GPU.
     bool prepareGpuCall()
     {
 #ifdef MALLOB_USE_GPAP
         const std::vector<int> clauses = _round_input.take();
         _gpap.pushClausesToGpu(mgi::span<const int>(clauses));
+        publish(_gpap.pullResolveFromGPU());
         return !clauses.empty();
 #else
         const auto &clauses = _pre_buffer.getSelection(_pageSize);
@@ -266,7 +276,22 @@ private:
         return true;
 #endif
     }
-#ifndef MALLOB_USE_GPAP
+#ifdef MALLOB_USE_GPAP
+    // Hands GPAP's clauses to the post-buffer, which refuses a clause while sharing exports from it or when
+    // the bucket for the clause's length is full: that clause is lost.
+    void publish(std::vector<int> &&found)
+    {
+        size_t start = 0;
+        for (size_t i = 0; i < found.size(); i++)
+        {
+            if (found[i] != 0)
+                continue;
+            const int len = (int)(i - start);
+            _post_buffer.addClause({found.data() + start, len, len});
+            start = i + 1;
+        }
+    }
+#else
     void runProcessGpuResults()
     {
         while (!_terminate)
