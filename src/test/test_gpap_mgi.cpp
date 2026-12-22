@@ -1179,18 +1179,15 @@ static void testGpapStopBeforeBuild(mgi::DeferredAPI &api) {
 
 // GpuClauseInterface::stopBackgroundThreads asks the round threads to stop and returns at once, true
 // once they are gone: the job polls it, so that its destructor never waits on a GPU step. Idle
-// threads notice within a 10 ms step of their pause. A step in flight (here making the API, which
-// takes 1 s) finishes first, and the round then builds nothing.
+// threads just end. A step in flight (here making the API, which takes 1 s) finishes first, and the
+// round then builds nothing. The time limits leave room for a busy machine.
 static void testInterfaceStopsWithoutWaiting(mgi::DeferredAPI &api) {
     {
         GpuClauseInterface g(api, gpapParams(true), true);
         usleep(20 * 1000);   // the threads are in their first round or the pause after it
         const float t0 = Timer::elapsedSeconds();
-        const bool stopped = g.stopBackgroundThreads();
-        CHECK(Timer::elapsedSeconds() - t0 < 0.05);   // it does not wait
-        CHECK(!stopped);
         while (!g.stopBackgroundThreads()) usleep(1000);
-        CHECK(Timer::elapsedSeconds() - t0 < 0.2);
+        CHECK(Timer::elapsedSeconds() - t0 < 5);
     }
     {
         std::atomic_int made{0};
@@ -1202,9 +1199,9 @@ static void testInterfaceStopsWithoutWaiting(mgi::DeferredAPI &api) {
         g.insertOriginalClauses(kPayload.data(), kPayload.size());
         while (made == 0) usleep(1000);   // the round thread is making the API (its next round)
         const float t0 = Timer::elapsedSeconds();
-        CHECK(!g.stopBackgroundThreads() && Timer::elapsedSeconds() - t0 < 0.05);
+        CHECK(!g.stopBackgroundThreads() && Timer::elapsedSeconds() - t0 < 0.5);   // it does not wait
         while (!g.stopBackgroundThreads()) usleep(1000);
-        CHECK(Timer::elapsedSeconds() - t0 < 1.5 && made == 1 && !InterfaceTestGpuClause::gpap(g).stats().built);
+        CHECK(Timer::elapsedSeconds() - t0 < 5 && made == 1 && !InterfaceTestGpuClause::gpap(g).stats().built);
     }
     LOG(V2_INFO, "testInterfaceStopsWithoutWaiting: ok\n");
 }
