@@ -282,6 +282,31 @@ static void testMgiGpuFreeReturnsTheMemory(mgi::DeferredAPI &api) {
     LOG(V2_INFO, "testMgiGpuFreeReturnsTheMemory: ok\n");
 }
 
+// A copy the driver refuses (here one past the end of its buffer) fails the call that asked for it, and the plug can
+// still be used. A build with MALLOB_ASSERT stops inside MGI instead, so there this checks nothing.
+static void testMgiGpuReportsARefusedCopy(mgi::DeferredAPI &api) {
+#if MALLOB_ASSERT
+    (void) api;
+    LOG(V2_INFO, "testMgiGpuReportsARefusedCopy: ok (nothing checked: MGI asserts in this build)\n");
+#else
+    std::unique_ptr<MgiGpu> g;
+    CHECK(MgiGpu::open(api, size_t(16) << 20, &g) == GPAP_OK);
+    gpap::GpuMem a = 0, b = 0;
+    CHECK(g->alloc(1024, &a) == GPAP_OK && g->alloc(1024, &b) == GPAP_OK);
+    std::vector<int8_t> host(4096, 3);
+    CHECK(g->upload(a, host.data(), 4096) == GPAP_ERR_CUDA);
+    CHECK(std::string(gpap_last_error()).find("copy") != std::string::npos);
+    CHECK(g->copy(b, a, 4096) == GPAP_ERR_CUDA);
+    CHECK(g->download(host.data(), a, 0, 4096) == GPAP_ERR_CUDA);
+    CHECK(g->traffic().uploads == 0 && g->traffic().copies == 0 && g->traffic().downloads == 0);
+    CHECK(g->upload(a, host.data(), 1024) == GPAP_OK && g->copy(b, a, 1024) == GPAP_OK);
+    CHECK(down(*g, b, 0, 1024) == std::vector<int8_t>(1024, 3));
+    g->free(a);
+    g->free(b);
+    LOG(V2_INFO, "testMgiGpuReportsARefusedCopy: ok\n");
+#endif
+}
+
 // The largest buffer the plug takes is the devices' own limit, as MGI reports it (OpenCL's largest
 // allocation on every device of MGI's context), within the budget: not a fixed 1 GiB. A buffer past
 // 1 GiB is usable to its end where the device allows one.
@@ -1786,6 +1811,7 @@ int main(int argc, char *argv[]) {
     testMgiGpuBasics(api);
     testMgiGpuBudgetIsHard(api);
     testMgiGpuFreeReturnsTheMemory(api);
+    testMgiGpuReportsARefusedCopy(api);
     testMgiGpuCountsTraffic(api);
     testMgiGpuWaitsWithoutSpinning(api);
     testMgiKnownAnswer(api);

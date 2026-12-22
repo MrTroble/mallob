@@ -207,6 +207,19 @@ gpap_status MgiGpu::zero(gpap::GpuMem m, size_t bytes) {
     return run("fill_i8", (int64_t)bytes, 1, {gpap::buf(m), gpap::i32(0), gpap::i64((int64_t)bytes)});
 }
 
+gpap_status MgiGpu::copyAndWait(mgi::Memory src, size_t srcOffset, mgi::Memory dst, size_t dstOffset, size_t bytes) {
+    const mgi::Task task = api_.copyMemory(src, dst, one(mgi::MemoryCopyInfo{bytes, srcOffset, dstOffset}));
+    bool failed = !task;   // without MALLOB_ASSERT, MGI returns no task when the driver refuses the copy
+    if (task) {
+        api_.waitTasks(one(task));
+        failed = api_.getStatus(one(task)).at(0) == mgi::TaskStatus::Error;
+        api_.freeObj(task);
+    }
+    if (!failed) return GPAP_OK;
+    gpap::set_error("MGI: a copy of %zu bytes failed on the device", bytes);
+    return GPAP_ERR_CUDA;
+}
+
 gpap_status MgiGpu::upload(gpap::GpuMem dst, const void *src, size_t bytes) {
     if (bytes == 0) return GPAP_OK;
     if (const gpap_status st = sync(); st != GPAP_OK) return st;
@@ -215,7 +228,7 @@ gpap_status MgiGpu::upload(gpap::GpuMem dst, const void *src, size_t bytes) {
         const size_t n = std::min(kBounceBytes, bytes - done);
         const mgi::BufferUpdateInfo update{(void *)(bytesIn + done), n, 0};
         api_.writeMemory(bounce_, one(update));
-        api_.copyMemoryWait(bounce_, asMemory(dst), one(mgi::MemoryCopyInfo{n, 0, done}));
+        if (const gpap_status st = copyAndWait(bounce_, 0, asMemory(dst), done, n); st != GPAP_OK) return st;
     }
     traffic_.uploads++;
     traffic_.bytesUp += (int64_t)bytes;
@@ -228,9 +241,13 @@ gpap_status MgiGpu::download(void *dst, gpap::GpuMem src, size_t offset, size_t 
     auto *bytesOut = static_cast<uint8_t *>(dst);
     for (size_t done = 0; done < bytes; done += kBounceBytes) {
         const size_t n = std::min(kBounceBytes, bytes - done);
-        api_.copyMemoryWait(asMemory(src), bounce_, one(mgi::MemoryCopyInfo{n, offset + done, 0}));
+        if (const gpap_status st = copyAndWait(asMemory(src), offset + done, bounce_, 0, n); st != GPAP_OK) return st;
         // MGI locks each buffer while a ReadLock lives: it must be gone before the next write.
         const auto lock = api_.readMemory(bounce_, one(mgi::ReadInfo{n, 0}));
+        if (lock.ptr.empty() || !lock.ptr[0]) {
+            gpap::set_error("MGI could not read %zu bytes back from the GPU", n);
+            return GPAP_ERR_CUDA;
+        }
         std::memcpy(bytesOut + done, lock.ptr[0], n);
     }
     traffic_.downloads++;
@@ -241,7 +258,7 @@ gpap_status MgiGpu::download(void *dst, gpap::GpuMem src, size_t offset, size_t 
 gpap_status MgiGpu::copy(gpap::GpuMem dst, gpap::GpuMem src, size_t bytes) {
     if (bytes == 0) return GPAP_OK;
     if (const gpap_status st = sync(); st != GPAP_OK) return st;
-    api_.copyMemoryWait(asMemory(src), asMemory(dst), one(mgi::MemoryCopyInfo{bytes, 0, 0}));
+    if (const gpap_status st = copyAndWait(asMemory(src), 0, asMemory(dst), 0, bytes); st != GPAP_OK) return st;
     traffic_.copies++;
     traffic_.bytesCopied += (int64_t)bytes;
     return GPAP_OK;
@@ -293,11 +310,11 @@ gpap_status MgiGpu::view(gpap::GpuMem src, size_t offset, gpap::GpuMem *out) {
     gpap_status st = alloc(bytes, &v);
     if (st != GPAP_OK) return st;
     st = sync();   // the copy must see every earlier launch
+    if (st == GPAP_OK) st = copyAndWait(asMemory(src), offset, asMemory(v), 0, bytes);
     if (st != GPAP_OK) {
         free(v);
         return st;
     }
-    api_.copyMemoryWait(asMemory(src), asMemory(v), one(mgi::MemoryCopyInfo{bytes, offset, 0}));
     traffic_.copies++;
     traffic_.bytesCopied += (int64_t)bytes;
     *out = v;

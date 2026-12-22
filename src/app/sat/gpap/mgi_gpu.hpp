@@ -24,7 +24,8 @@
 //  * MGI waits for a task in the OpenCL driver, and NVIDIA's spins there, taking a core while the GPU
 //    works. So on NVIDIA sync() flushes the launch's queue and polls its status, sleeping between polls.
 //  * Without MALLOB_ASSERT, MGI ignores the errors its calls return. So run() refuses a launch MGI
-//    could not queue, and a launch that failed on the device fails the next transfer.
+//    could not queue, a launch that failed on the device fails the next transfer, and a copy that
+//    failed fails the call that needed it.
 //
 // Not thread-safe, like the engine that owns it. `api` must outlive it.
 class MgiGpu final : public gpap::Gpu {
@@ -99,6 +100,8 @@ private:
     void waitWithoutSpinning(mgi::Task task);
     static constexpr int kPollMicros = 50;
     bool pollWaits_ = false;   // MGI runs on NVIDIA's OpenCL
+    // Copies `bytes` on the device and waits for them. GPAP_ERR_CUDA if the copy could not start or failed.
+    gpap_status copyAndWait(mgi::Memory src, size_t srcOffset, mgi::Memory dst, size_t dstOffset, size_t bytes);
     // The device copy of a parameter block, kept for reuse (at most 8 per kernel).
     gpap_status paramBlock(const std::string &key, const std::vector<int64_t> &values,
                            gpap::GpuMem *out);
