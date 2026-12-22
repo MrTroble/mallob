@@ -315,7 +315,7 @@ static void testMgiGpuTakesTheDevicesLargestBuffer(mgi::DeferredAPI &api) {
     const int64_t device = (int64_t) api.maxAllocationSize();
     CHECK(device >= (int64_t(128) << 20));   // OpenCL's floor
     std::unique_ptr<MgiGpu> g, small;
-    CHECK(MgiGpu::open(api, size_t(64) << 30, &g) == GPAP_OK && g->maxBufferBytes() == device);
+    CHECK(MgiGpu::open(api, 2 * (size_t) device, &g) == GPAP_OK && g->maxBufferBytes() == device);
     const size_t budget = size_t(64) << 20;
     CHECK(MgiGpu::open(api, budget, &small) == GPAP_OK && small->maxBufferBytes() == (int64_t) budget);
     const size_t n = size_t(5) << 28;   // 1.25 GiB
@@ -383,8 +383,8 @@ static bool mgiOnNvidia() {
 }
 
 // On NVIDIA the plug polls, and waiting for the GPU does not burn a core (that driver's own wait spins): over a
-// sweep of 1,998,000 pairs the calling thread's CPU time stays under half the wall time. On any other driver the
-// plug waits in the driver, and only the sweep's result is checked.
+// sweep of 1,998,000 pairs the calling thread is off the CPU for at least half the time it waits, however fast the
+// GPU. On any other driver the plug waits in the driver, and only the sweep's result is checked.
 static void testMgiGpuWaitsWithoutSpinning(mgi::DeferredAPI &api) {
     std::vector<int32_t> lits, lens;   // 120,000 distinct clauses of 3 literals over 3,009 variables
     for (int i = 0; i < 120000; i++) {
@@ -399,6 +399,7 @@ static void testMgiGpuWaitsWithoutSpinning(mgi::DeferredAPI &api) {
     CHECK(gpap::engine_create_on(f, nullptr, g->share(), &e) == GPAP_OK);
     std::vector<int32_t> pool;   // both signs of 1,000 variables
     for (int v = 1; v <= 1000; v++) pool.insert(pool.end(), {v, -v});
+    const double waitedBefore = g->traffic().waitSeconds;
     timespec c0, c1;
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
     const auto start = std::chrono::steady_clock::now();
@@ -413,11 +414,12 @@ static void testMgiGpuWaitsWithoutSpinning(mgi::DeferredAPI &api) {
     CHECK(st.probed == 1998000 && st.exhausted == 1);
     const bool polls = g->pollsWhileWaiting();
     CHECK(polls == mgiOnNvidia());
-    if (polls) CHECK(wall > 0 && cpu < 0.5 * wall);
+    const double waited = g->traffic().waitSeconds - waitedBefore;
+    if (polls) CHECK(waited > 0 && cpu < wall - 0.5 * waited);
     gpap_engine_free(e);
     gpap_formula_free(f);
-    LOG(V2_INFO, "testMgiGpuWaitsWithoutSpinning: ok (%.3f s CPU in a %.3f s sweep, waiting %s)\n", cpu, wall,
-        polls ? "by polling" : "in the driver");
+    LOG(V2_INFO, "testMgiGpuWaitsWithoutSpinning: ok (%.3f s CPU in a %.3f s sweep, waiting %.3f s %s)\n", cpu, wall,
+        waited, polls ? "by polling" : "in the driver");
 }
 
 static void testMgiKnownAnswer(mgi::DeferredAPI &api) {
