@@ -100,7 +100,6 @@ public:
         long toSharing = 0, refused = 0, dropped = 0, exported = 0;
         double roundSeconds = 0, roundCpuSeconds = 0;
         int32_t rows = 0;
-        bool polls = false;   // MGI's plug waits for the GPU by polling, not spinning
         MgiGpu::Traffic traffic;
     };
     GpapTotals gpapTotals() const
@@ -116,7 +115,6 @@ public:
         t.roundSeconds = _round_seconds;
         t.roundCpuSeconds = _round_cpu_seconds;
         t.rows = _gpap.rows();
-        t.polls = _gpap.gpuPolls();
         t.traffic = _gpap.traffic();
         return t;
     }
@@ -339,7 +337,7 @@ private:
                      "GPU calls %.2f s (%.0f%%) on %d rows, %.2fM probes/s, %.1fM implications/s; %lld fixpoints, %lld cut "
                      "short; found %lld units, folded %lld shared units; %ld to sharing (%ld refusals, %ld dropped), %ld "
                      "exported by sharing; MGI %.1f MB up, %.1f MB down, %lld launches; the rounds took %.2f s, %.2f s of "
-                     "it CPU (waiting %s)\n",
+                     "it CPU\n",
             label, dt, (long long) (b.input.clausesTaken - a.input.clausesTaken),
             (long long) (b.input.litsTaken - a.input.litsTaken), (long long) (b.gpap.rounds - a.gpap.rounds),
             (long long) (b.input.clausesDropped - a.input.clausesDropped), gpu, dt > 0 ? 100 * gpu / dt : 0.0, b.rows,
@@ -349,7 +347,7 @@ private:
             b.toSharing - a.toSharing, b.refused - a.refused, b.dropped - a.dropped, b.exported - a.exported,
             (b.traffic.bytesUp - a.traffic.bytesUp) / 1e6, (b.traffic.bytesDown - a.traffic.bytesDown) / 1e6,
             (long long) (b.traffic.launches - a.traffic.launches), b.roundSeconds - a.roundSeconds,
-            b.roundCpuSeconds - a.roundCpuSeconds, b.polls ? "by polling" : "in the driver");
+            b.roundCpuSeconds - a.roundCpuSeconds);
     }
 #else
     void runPrepareGpuCalls()

@@ -152,9 +152,8 @@ public:
     int64_t deviceBytes() const { return _gpu ? _gpu->deviceBytes() : 0; }
     // What MGI moved for the engine so far, also once it closed.
     MgiGpu::Traffic traffic() const { return _gpu ? _gpu->traffic() : _traffic; }
-    // The rows GPAP's last call used (0 once closed), and whether the plug waits for the GPU by polling.
+    // The rows GPAP's last call used (0 once closed).
     int32_t rows() const { return _e ? gpap_engine_k(_e) : 0; }
-    bool polls() const { return _gpu && _gpu->pollsWhileWaiting(); }
 
 private:
     std::unique_ptr<MgiGpu> _gpu;

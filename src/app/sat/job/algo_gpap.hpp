@@ -99,8 +99,6 @@ public:
     // without an engine).
     MgiGpu::Traffic traffic() const { return _engine.traffic(); }
     int32_t rows() const { return _engine.rows(); }
-    // Whether the plug waits for the GPU by polling and sleeping, not spinning in the driver.
-    bool gpuPolls() const { return _engine.polls(); }
 #endif
 
     // The formula's clauses, zero-terminated. Only the first counts: the engine is built over it, and

@@ -1693,7 +1693,7 @@ static void testSummaryOnlyWhenTheRoundsDidSomething(mgi::DeferredAPI &api) {
     const Totals took = g.gpapTotals();
     CHECK(InterfaceTestGpuClause::summaryDue(idle, took));
     InterfaceTestAlgoGPAP::failThenRound(InterfaceTestGpuClause::gpap(g));   // GPAP gives up
-    CHECK(InterfaceTestGpuClause::gpap(g).rows() == 0 && !InterfaceTestGpuClause::gpap(g).gpuPolls());
+    CHECK(InterfaceTestGpuClause::gpap(g).rows() == 0);
     shareTwoClauses(g);
     InterfaceTestGpuClause::round(g);
     CHECK(!InterfaceTestGpuClause::summaryDue(took, g.gpapTotals()));
