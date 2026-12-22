@@ -47,7 +47,7 @@ public:
         int64_t clauses = 0;
         int64_t deviceBytes = 0; // what MGI holds on the GPU for the engine
         bool built = false;      // the engine is up
-        bool failed = false;     // making the API, opening the GPU or the build failed: no more tries
+        bool failed = false;     // a step failed, at the start or in a round: no more tries
         int64_t rounds = 0, sharedClauses = 0, sharedLits = 0; // rounds that took clauses, and what they took
         int64_t unitsFolded = 0;   // the shared units the root gained
 #ifdef MALLOB_USE_GPAP

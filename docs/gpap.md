@@ -25,17 +25,13 @@ a kernel, report memory. [`MgiGpu`](../src/app/sat/gpap/mgi_gpu.hpp) implements 
   runs each kernel as an MGI task. Launch sizes and argument layout follow GPAP's launch rules
   (`<gpap/opencl_launch.hpp>`), the same rules as GPAP's own OpenCL plug.
 - **Memory.** `MgiGpu` gets a memory budget when it is opened. It reports the budget to GPAP as a
-  grant (`GpuMemory::GRANT`), less what it holds, and GPAP sizes its batches to fit. It refuses a
-  buffer that would put what it holds past the budget, or one larger than the device allows (the
-  limit MGI reports, about a quarter of the memory), with an error GPAP reports, because MGI aborts
-  the process on a failed allocation.
+  grant (`GpuMemory::GRANT`), less what it holds, and GPAP sizes its batches to fit. A buffer past the
+  budget, or larger than the driver allows (MGI reports that limit), is an error GPAP reports.
 - **Ordering.** MGI's queue may run tasks out of order, and its transfers do not wait for queued
   tasks. So each launch waits for the previous one, and each transfer waits for the last launch.
-- **Transfers.** Host copies go through one persistent 8 MiB host-visible buffer: MGI's direct reads
-  and writes of device memory left a staging buffer behind each time (fixed in MGI since).
+- **Transfers.** Host copies go through one persistent 8 MiB host-visible buffer.
 - **Waiting.** NVIDIA's OpenCL spins while it waits for a launch, taking a CPU core from the solvers. On
-  NVIDIA `MgiGpu` polls the launch's status with 50 µs sleeps instead; other drivers wait themselves
-  (PoCL's launches complete only while a thread waits on them).
+  NVIDIA `MgiGpu` polls the launch's status with 50 µs sleeps instead; other drivers wait themselves.
 
 ## In mallob
 
@@ -51,8 +47,9 @@ build/mallob -mono=<formula.cnf> -t=<threads> -gpap=1 -gpap-mem=8192
   rounds back to back on one thread. The first round after the formula arrives makes the job's MGI API,
   opens `MgiGpu` with `-gpap-mem` MiB and builds the engine. Every round gets the clauses sharing brought
   since the last one, each once ([`GpapRoundInput`](../src/app/sat/gpap/round_input.hpp); past
-  `-gpap-input-lits` literals waiting, the oldest are dropped, units last, and counted). With nothing new
-  to take, or while the job is suspended, the thread looks again 10 ms later.
+  `-gpap-input-lits` literals waiting, the oldest are dropped, units last, and counted). Probing uses only
+  the units among them. With nothing new to take, or while the job is suspended, the thread looks again
+  10 ms later.
 - **Strategies.** [`AlgoGPAP`](../src/app/sat/job/algo_gpap.hpp) folds into the [engine](../src/app/sat/gpap/engine.hpp)'s
   root the shared units it does not hold yet, then runs the [strategies](../src/app/sat/gpap/strategy.hpp)
   `-gpap-work` lists, in order, one file each ([`GpapWork`](../src/app/sat/gpap/work.hpp)). `probe`, the
@@ -63,27 +60,28 @@ build/mallob -mono=<formula.cnf> -t=<threads> -gpap=1 -gpap-mem=8192
   after sharing's next export ([`GpapPublisher`](../src/app/sat/gpap/publisher.hpp)).
 
 With `-gpap=0`, the default, the job never makes an MGI API. If GPAP cannot start (no device, an engine
-larger than `-gpap-mem`, or a formula GPAP's packing does not hold), the job logs why and goes on
-without it.
+larger than `-gpap-mem`, or a formula GPAP's packing does not hold), or a launch or copy fails later, the
+job logs why and goes on without it.
 
 ## Log and limits
 
 The log shows the start-up cost (`[GPAP] engine of <n> clauses ... built in <s> s`) and what the rounds
 run, a line per fixpoint call (`[GPAP] fixpoint: ...`), and what the layer did, every 10 s while it works
 and at the job's end (`[GPAP] last 10.0 s: ...`, `[GPAP] in total over ...`): the clauses it took and
-dropped, the GPU's time, share and rates, the fixpoints, the units found and folded, what went through
-sharing, MGI's traffic, and the rounds' wall and CPU time.
+dropped, the time in probing calls, its share and rates, the fixpoints, the units found and folded, what
+went through sharing, MGI's traffic, and the rounds' wall and CPU time.
 MGI makes its context over every visible GPU and compiles the kernels for each, so let mallob see only
 the GPU it should use (`CUDA_VISIBLE_DEVICES`). Known limits:
 - Each MPI process that runs part of a job builds its own engine, with its own `-gpap-mem`; so does each
-  solving stage of `-mono-app=SATWITHPRE`.
-- MGI never releases its kernels, so each job's OpenCL context stays on the GPU until the process ends:
-  a process that runs many GPAP jobs, as SATWITHPRE's stages do, grows on the GPU.
+  solving stage of `-mono-app=SATWITHPRE`. A suspended job keeps its engine (`-jc` of them per process, by
+  default 4). Nothing checks the sum against the GPU's free memory.
+- GPAP reads its options from mallob's command line: those set for one job, or one stage, are ignored.
+- A solver process that restarts after a crash does not get the units GPAP found before.
+- MGI never releases its kernels, so each job's OpenCL context stays on the GPU until the process ends.
 - With `-gpap=1`, the GPU's hook into clause sharing replaces cross-job sharing's (`-cjc`).
 - GPAP stays off under proof production or on-the-fly checking: its units would carry no IDs.
 - A GPAP call cannot be cancelled: a job that ends or is suspended during the engine's build or a fixpoint
-  call keeps the GPU until the call returns (a fixpoint call: at most `-gpap-probe-seconds`, no bound with
-  0). On MGI the budget is checked between launches, so a call can pass it by one launch.
+  call keeps the GPU until the call returns (a fixpoint call: `-gpap-probe-seconds` plus at most one launch).
 - A GPAP build leaves out ReBaR, MGI's own GPU algorithm, and its test, `test_mgi_base`.
 
 ## Build

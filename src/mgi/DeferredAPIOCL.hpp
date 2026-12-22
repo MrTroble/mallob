@@ -193,7 +193,7 @@ namespace mgi
         }
 
         // The largest buffer every device of the context can hold (CL_DEVICE_MAX_MEM_ALLOC_SIZE), so that a
-        // caller can stay under it: allocate() does not return a failed allocation. 0 if a device cannot tell.
+        // caller can stay under it: with MALLOB_ASSERT, a failed allocation aborts. 0 if a device cannot tell.
         size_t maxAllocationSize() const
         {
             size_t least = 0;
