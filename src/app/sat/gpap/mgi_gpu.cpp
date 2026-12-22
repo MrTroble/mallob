@@ -1,7 +1,9 @@
 #include "app/sat/gpap/mgi_gpu.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <thread>
 
 #include <gpap/opencl_launch.hpp>
 
@@ -25,15 +27,6 @@ mgi::Memory asMemory(gpap::GpuMem m) {
 template <typename T>
 mgi::span<const T> one(const T &value) {
     return mgi::span<const T>(&value, 1);
-}
-
-// The size a buffer of `bytes` (at least 16) is allocated with: rounded up to a quarter of its
-// power of two, so buffers of near sizes share a class and are reused, at most 25% larger.
-size_t sizeClass(size_t bytes) {
-    size_t power = 16;
-    while (power <= bytes / 2) power *= 2;
-    const size_t step = std::max<size_t>(power / 4, 16);
-    return (bytes + step - 1) / step * step;
 }
 
 // MgiGpu::share's plug: every call goes to the MgiGpu, which it does not own.
@@ -92,21 +85,28 @@ gpap_status MgiGpu::open(mgi::DeferredAPI &api, size_t memBytes, std::unique_ptr
         gpap::set_error("MGI cannot allocate the bounce buffer");
         return GPAP_ERR_MEMORY;
     }
-    out->reset(new MgiGpu(api, memBytes, kernel, memories[0], memories[1]));
+    int64_t deviceMaxBuffer = kMaxBufferBytes;
+#ifdef MGI_API_OCL_HOST
+    if (const size_t device = api.maxAllocationSize(); device > 0) deviceMaxBuffer = (int64_t)device;
+#endif
+    out->reset(new MgiGpu(api, memBytes, deviceMaxBuffer, kernel, memories[0], memories[1]));
+#ifdef MGI_API_OCL_HOST
+    (*out)->pollWaits_ = api.onNvidia();
+#endif
+    LOG(V3_VERB, "[MgiGpu] waits for a launch %s\n",
+        (*out)->pollWaits_ ? "by polling, sleeping between polls" : "in the driver");
     return GPAP_OK;
 }
 
-MgiGpu::MgiGpu(mgi::DeferredAPI &api, size_t memBytes, mgi::Kernel kernel, mgi::Memory bounce,
-               mgi::Memory nullBuffer)
-    : api_(api), memBytes_(memBytes), kernel_(kernel), bounce_(bounce), null_(nullBuffer),
-      held_((int64_t)kBounceBytes + 16), onDevice_((int64_t)kBounceBytes + 16) {}
+MgiGpu::MgiGpu(mgi::DeferredAPI &api, size_t memBytes, int64_t deviceMaxBuffer, mgi::Kernel kernel,
+               mgi::Memory bounce, mgi::Memory nullBuffer)
+    : api_(api), memBytes_(memBytes), deviceMaxBuffer_(deviceMaxBuffer), kernel_(kernel), bounce_(bounce), null_(nullBuffer),
+      held_((int64_t)kBounceBytes + 16) {}
 
 MgiGpu::~MgiGpu() {
     sync();
     for (auto &kv : params_)
         for (const ParamBlock &p : kv.second) free(p.mem);
-    for (auto &kv : spare_)
-        for (gpap::GpuMem m : kv.second) api_.freeObj(asMemory(m));
     api_.freeObj(bounce_);
     api_.freeObj(null_);
 }
@@ -124,9 +124,8 @@ gpap_status MgiGpu::memory(gpap::GpuMemory *out) {
 }
 
 int64_t MgiGpu::maxBufferBytes() const {
-    // MGI aborts on a failed allocation, so stay inside what an OpenCL GPU allows in one buffer:
-    // OpenCL guarantees a quarter of the device's memory, so 1 GiB on any GPU with 4 GiB or more.
-    return std::min((int64_t)memBytes_, kMaxBufferBytes);
+    // MGI aborts on a failed allocation, so stay inside what the devices allow in one buffer.
+    return std::min((int64_t)memBytes_, deviceMaxBuffer_);
 }
 
 gpap_status MgiGpu::alloc(size_t bytes, gpap::GpuMem *out) {
@@ -145,28 +144,15 @@ gpap_status MgiGpu::alloc(size_t bytes, gpap::GpuMem *out) {
                         "(%lld bytes in use)", bytes, memBytes_, (long long)held_);
         return GPAP_ERR_MEMORY;
     }
-    size_t allocated = sizeClass(size);
-    if ((int64_t)allocated > maxBufferBytes()) allocated = size;
-    *out = 0;
-    for (auto it = spare_.lower_bound(allocated); it != spare_.end() && it->first <= 2 * allocated; ++it) {
-        if (it->second.empty()) continue;
-        *out = it->second.back();
-        it->second.pop_back();
-        allocated = it->first;
-        break;
+    const auto memories = api_.allocate(one(mgi::AllocationInfo::from(mgi::MemoryType::DeviceLocal, size)));
+    if (memories.size() != 1 || !memories[0]) {
+        LOG(V1_WARN, "[MgiGpu] allocating %zu bytes failed\n", size);
+        gpap::set_error("MGI: allocating %zu bytes failed", size);
+        *out = 0;
+        return GPAP_ERR_MEMORY;
     }
-    if (!*out) {
-        const auto memories =
-            api_.allocate(one(mgi::AllocationInfo::from(mgi::MemoryType::DeviceLocal, allocated)));
-        if (memories.size() != 1 || !memories[0]) {
-            LOG(V1_WARN, "[MgiGpu] allocating %zu bytes failed\n", allocated);
-            gpap::set_error("MGI: allocating %zu bytes failed", allocated);
-            return GPAP_ERR_MEMORY;
-        }
-        *out = (gpap::GpuMem)memories[0].internal;
-        onDevice_ += (int64_t)allocated;
-    }
-    sizes_[*out] = Buffer{size, allocated};
+    *out = (gpap::GpuMem)memories[0].internal;
+    sizes_[*out] = size;
     held_ += (int64_t)size;
     return GPAP_OK;
 }
@@ -174,18 +160,37 @@ gpap_status MgiGpu::alloc(size_t bytes, gpap::GpuMem *out) {
 void MgiGpu::free(gpap::GpuMem m) {
     const auto it = sizes_.find(m);
     if (it == sizes_.end()) return;
-    // Kept for reuse, not released (MGI cannot). A launch still queued that uses it runs before
-    // anything its next owner does: every launch waits for the previous one, every transfer for
-    // the last launch.
-    held_ -= (int64_t)it->second.bytes;
-    spare_[it->second.allocated].push_back(m);
+    // Released now: MGI queues a launch when run() is called, and OpenCL deletes a released buffer
+    // only after the commands queued with it have finished.
+    api_.freeObj(asMemory(m));
+    held_ -= (int64_t)it->second;
     sizes_.erase(it);
+}
+
+void MgiGpu::waitWithoutSpinning(mgi::Task task) {
+#ifdef MGI_API_OCL_HOST
+    if (pollWaits_) {
+        const cl_event event = (cl_event)task.internal;
+        // MGI never flushes its queue, and a launch that is only polled may stay in it for good. So without a
+        // flush, no polling: MGI's own wait below flushes.
+        cl_command_queue queue = nullptr;
+        const bool flushed = clGetEventInfo(event, CL_EVENT_COMMAND_QUEUE, sizeof(queue), &queue, nullptr) ==
+                                 CL_SUCCESS && queue && clFlush(queue) == CL_SUCCESS;
+        cl_int status = CL_QUEUED;   // then submitted, running, complete (0), or an error (negative)
+        while (flushed && clGetEventInfo(event, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(status), &status, nullptr) ==
+                   CL_SUCCESS && status > CL_COMPLETE)
+            std::this_thread::sleep_for(std::chrono::microseconds(kPollMicros));
+    }
+#endif
+    api_.waitTasks(one(task));   // done by now where polled: this returns at once
 }
 
 gpap_status MgiGpu::sync() {
     gpap_status st = GPAP_OK;
     if (last_) {
-        api_.waitTasks(one(last_));
+        const auto start = std::chrono::steady_clock::now();
+        waitWithoutSpinning(last_);
+        traffic_.waitSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         // Without MALLOB_ASSERT, MGI ignores the errors it gets: read the launch's own status.
         if (api_.getStatus(one(last_)).at(0) == mgi::TaskStatus::Error) {
             gpap::set_error("MGI: a kernel launch failed on the device");
@@ -204,6 +209,19 @@ gpap_status MgiGpu::zero(gpap::GpuMem m, size_t bytes) {
     return run("fill_i8", (int64_t)bytes, 1, {gpap::buf(m), gpap::i32(0), gpap::i64((int64_t)bytes)});
 }
 
+gpap_status MgiGpu::copyAndWait(mgi::Memory src, size_t srcOffset, mgi::Memory dst, size_t dstOffset, size_t bytes) {
+    const mgi::Task task = api_.copyMemory(src, dst, one(mgi::MemoryCopyInfo{bytes, srcOffset, dstOffset}));
+    bool failed = !task;   // without MALLOB_ASSERT, MGI returns no task when the driver refuses the copy
+    if (task) {
+        api_.waitTasks(one(task));
+        failed = api_.getStatus(one(task)).at(0) == mgi::TaskStatus::Error;
+        api_.freeObj(task);
+    }
+    if (!failed) return GPAP_OK;
+    gpap::set_error("MGI: a copy of %zu bytes failed on the device", bytes);
+    return GPAP_ERR_CUDA;
+}
+
 gpap_status MgiGpu::upload(gpap::GpuMem dst, const void *src, size_t bytes) {
     if (bytes == 0) return GPAP_OK;
     if (const gpap_status st = sync(); st != GPAP_OK) return st;
@@ -212,8 +230,10 @@ gpap_status MgiGpu::upload(gpap::GpuMem dst, const void *src, size_t bytes) {
         const size_t n = std::min(kBounceBytes, bytes - done);
         const mgi::BufferUpdateInfo update{(void *)(bytesIn + done), n, 0};
         api_.writeMemory(bounce_, one(update));
-        api_.copyMemoryWait(bounce_, asMemory(dst), one(mgi::MemoryCopyInfo{n, 0, done}));
+        if (const gpap_status st = copyAndWait(bounce_, 0, asMemory(dst), done, n); st != GPAP_OK) return st;
     }
+    traffic_.uploads++;
+    traffic_.bytesUp += (int64_t)bytes;
     return GPAP_OK;
 }
 
@@ -223,18 +243,26 @@ gpap_status MgiGpu::download(void *dst, gpap::GpuMem src, size_t offset, size_t 
     auto *bytesOut = static_cast<uint8_t *>(dst);
     for (size_t done = 0; done < bytes; done += kBounceBytes) {
         const size_t n = std::min(kBounceBytes, bytes - done);
-        api_.copyMemoryWait(asMemory(src), bounce_, one(mgi::MemoryCopyInfo{n, offset + done, 0}));
+        if (const gpap_status st = copyAndWait(asMemory(src), offset + done, bounce_, 0, n); st != GPAP_OK) return st;
         // MGI locks each buffer while a ReadLock lives: it must be gone before the next write.
         const auto lock = api_.readMemory(bounce_, one(mgi::ReadInfo{n, 0}));
+        if (lock.ptr.empty() || !lock.ptr[0]) {
+            gpap::set_error("MGI could not read %zu bytes back from the GPU", n);
+            return GPAP_ERR_CUDA;
+        }
         std::memcpy(bytesOut + done, lock.ptr[0], n);
     }
+    traffic_.downloads++;
+    traffic_.bytesDown += (int64_t)bytes;
     return GPAP_OK;
 }
 
 gpap_status MgiGpu::copy(gpap::GpuMem dst, gpap::GpuMem src, size_t bytes) {
     if (bytes == 0) return GPAP_OK;
     if (const gpap_status st = sync(); st != GPAP_OK) return st;
-    api_.copyMemoryWait(asMemory(src), asMemory(dst), one(mgi::MemoryCopyInfo{bytes, 0, 0}));
+    if (const gpap_status st = copyAndWait(asMemory(src), 0, asMemory(dst), 0, bytes); st != GPAP_OK) return st;
+    traffic_.copies++;
+    traffic_.bytesCopied += (int64_t)bytes;
     return GPAP_OK;
 }
 
@@ -275,20 +303,22 @@ gpap_status MgiGpu::paramBlock(const std::string &key, const std::vector<int64_t
 
 gpap_status MgiGpu::view(gpap::GpuMem src, size_t offset, gpap::GpuMem *out) {
     const auto it = sizes_.find(src);
-    if (it == sizes_.end() || offset >= it->second.bytes) {
+    if (it == sizes_.end() || offset >= it->second) {
         gpap::set_error("MGI plug: an argument offset of %zu is past its buffer", offset);
         return GPAP_ERR_ARG;
     }
-    const size_t bytes = it->second.bytes - offset;
+    const size_t bytes = it->second - offset;
     gpap::GpuMem v = 0;
     gpap_status st = alloc(bytes, &v);
     if (st != GPAP_OK) return st;
     st = sync();   // the copy must see every earlier launch
+    if (st == GPAP_OK) st = copyAndWait(asMemory(src), offset, asMemory(v), 0, bytes);
     if (st != GPAP_OK) {
         free(v);
         return st;
     }
-    api_.copyMemoryWait(asMemory(src), asMemory(v), one(mgi::MemoryCopyInfo{bytes, offset, 0}));
+    traffic_.copies++;
+    traffic_.bytesCopied += (int64_t)bytes;
     *out = v;
     return GPAP_OK;
 }
@@ -349,6 +379,7 @@ gpap_status MgiGpu::run(const char *key, int64_t n0, int64_t n1,
     }
     if (last_) api_.freeObj(last_);
     last_ = tasks.at(0);
+    traffic_.launches++;
     views_.insert(views_.end(), launchViews.begin(), launchViews.end());
     return GPAP_OK;
 }

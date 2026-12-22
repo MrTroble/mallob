@@ -86,10 +86,11 @@ void ForkedSatJob::doStartSolver() {
         _clause_comm
     ));
 
-    // Forward original problem clauses to GPU Clause interface
+    // Forward original problem clauses to GPU Clause interface; without a GPU nothing would read that copy
     assert(!desc.isRevisionIncomplete(0)); // TODO catch / (how to?) handle
-    _gpu_clauses.insertOriginalClauses(desc.getFormulaPayload(0), desc.getFormulaPayloadSize(0),
-        _params.compressFormula());
+    if (_gpu_clauses.inUse())
+        _gpu_clauses.insertOriginalClauses(desc.getFormulaPayload(0), desc.getFormulaPayloadSize(0),
+            _params.compressFormula());
 
     loadIncrements();
 
@@ -134,6 +135,7 @@ void ForkedSatJob::loadIncrements() {
 void ForkedSatJob::appl_suspend() {
     if (!_initialized) return;
 
+    _gpu_clauses.setSuspended(true);
     _core_alloc.returnAllCores();
 
     _solver->setSolvingState(SolvingStates::SUSPENDED);
@@ -143,6 +145,7 @@ void ForkedSatJob::appl_suspend() {
 void ForkedSatJob::appl_resume() {
     if (!_initialized) return;
 
+    _gpu_clauses.setSuspended(false);
     if (_core_alloc.empty()) {
         _core_alloc.requestCores(getNumThreads());
         setNumThreads(_core_alloc.getNbAllocated());

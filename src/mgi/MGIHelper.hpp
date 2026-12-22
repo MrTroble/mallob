@@ -1,7 +1,7 @@
 #pragma once
 
 #include "DeferredAPI.hpp"
-#ifdef MGI_USE_GPU
+#ifdef MALLOB_USE_GPU
 #include <mgi_kernel/MGIShared.hpp>
 
 inline void printDebugOutput(mgi::DeferredAPI &_mgi_api, mgi::Kernel resolutionKernel, mgi::Memory mgiInfo)

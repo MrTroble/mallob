@@ -24,7 +24,7 @@ public:
     AlgoReBaR(mgi::DeferredAPI &mgiApi, bool verify_gpu_resolvents) : _mgi_api(mgiApi),
                                                                       _verify_gpu_resolvents(verify_gpu_resolvents)
     {
-        #ifdef MGI_USE_GPU
+        #ifdef MALLOB_USE_GPU
         using namespace mgi;
         // WAIT_FOR_DEBUGGER
         resolutionKernel = mgiApi.loadKernel("mgi_kernel/resolution_kernel.cpp");
@@ -34,7 +34,7 @@ public:
 
     inline std::tuple<size_t, size_t, std::vector<uint32_t>> prepareClauseFormat(mgi::span<int> values)
     {
-        #ifdef MGI_USE_GPU
+        #ifdef MALLOB_USE_GPU
         std::vector<uint32_t> prefixes;
         prefixes.push_back((uint32_t)pagesLoaded.size()); // ADD CURRENT PAGE ID AT THE START
         prefixes.push_back(0);
@@ -77,7 +77,7 @@ public:
     // Function called from within (?)
     inline void pushClausesToGpu(mgi::span<const int> values)
     {
-        #ifdef MGI_USE_GPU
+        #ifdef MALLOB_USE_GPU
         LOG(V3_VERB, "Start push to GPU\n");
         using namespace mgi;
 
@@ -137,7 +137,7 @@ public:
 
     inline void verifyGPUResolvents(const std::vector<int> &result)
     {
-        #ifdef MGI_USE_GPU
+        #ifdef MALLOB_USE_GPU
         using namespace mgi;
         LOG(V1_WARN, "Verifying GPU resolvents, this might be slow!\n");
         ReadInfo readSize{lastClauseAmount * sizeof(MGIReservoir)};
@@ -232,7 +232,7 @@ public:
 
     inline std::vector<int> pullResolveFromGPU()
     {
-        #ifdef MGI_USE_GPU
+        #ifdef MALLOB_USE_GPU
         using namespace mgi;
         if (!lastTask)
         {

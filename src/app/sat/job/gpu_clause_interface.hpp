@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <future>
 #include <limits>
 #include <vector>
@@ -20,6 +21,8 @@
 #include "app/sat/job/algo_rebar.hpp"
 #include "app/sat/job/algo_gpap.hpp"
 #include "app/sat/job/gpu_api_source.hpp"
+#include "app/sat/gpap/publisher.hpp"
+#include "app/sat/gpap/round_input.hpp"
 
 class InterfaceTestGpuClause;
 
@@ -41,6 +44,7 @@ private:
     AlgoReBaR _rebar;
 #endif
     AlgoGPAP _gpap;
+    GpapRoundInput _round_input; // GPAP's input: the clauses sharing brought since the last round
 
     const int _pageSize{65536};
 
@@ -58,7 +62,8 @@ public:
         _rebar(_mgi_api, params.verifyGPUResolvents()),
 #endif
         _gpap([this]() -> mgi::DeferredAPI & { return _api_source.get(); }, params.gpap(),
-              size_t(params.gpapMem()) << 20)
+              size_t(params.gpapMem()) << 20, gpapOptions(params)),
+        _round_input(size_t(params.gpapInputLits()))
     {
         this->_useBackgroundThreads = useBackgroundThreads;
         if (useBackgroundThreads)
@@ -72,7 +77,48 @@ public:
     {
         if (_useBackgroundThreads)
             joinBackgroundThreads();
+#ifdef MALLOB_USE_GPAP
+        if (_gpap.stats().built)
+        {
+            GpapTotals start;
+            start.at = _created_at;
+            logGpapSummary("in total over", start, gpapTotals());
+        }
+#endif
     }
+
+#ifdef MALLOB_USE_GPAP
+    // What GPAP's layer did so far, as its summary lines report it: the input's counts; the rounds'
+    // statistics; what went to sharing (handed to the post-buffer, refusals, drops) and what sharing
+    // exported; the rounds' wall and CPU time; the engine's rows and what MGI moved. Call it from the
+    // round thread, or when no round runs.
+    struct GpapTotals
+    {
+        float at = 0;
+        GpapRoundInput::Counts input;
+        AlgoGPAP::Stats gpap;
+        long toSharing = 0, refused = 0, dropped = 0, exported = 0;
+        double roundSeconds = 0, roundCpuSeconds = 0;
+        int32_t rows = 0;
+        MgiGpu::Traffic traffic;
+    };
+    GpapTotals gpapTotals() const
+    {
+        GpapTotals t;
+        t.at = Timer::elapsedSeconds();
+        t.input = _round_input.counts();
+        t.gpap = _gpap.stats();
+        t.toSharing = _publisher.accepted();
+        t.refused = _publisher.refusals();
+        t.dropped = _publisher.dropped();
+        t.exported = _nb_exported;
+        t.roundSeconds = _round_seconds;
+        t.roundCpuSeconds = _round_cpu_seconds;
+        t.rows = _gpap.rows();
+        t.traffic = _gpap.traffic();
+        return t;
+    }
+#endif
 
     // Asks the round threads to stop and returns at once: true once they are gone. The job polls it
     // before it is destroyed (ForkedSatJob::appl_isDestructible), so that its destructor never waits
@@ -86,6 +132,10 @@ public:
         };
         return gone(_fut_pre) && gone(_fut_post);
     }
+
+    // The job was suspended, or goes on: while it is suspended GPAP begins no round. One under way finishes,
+    // the engine's build included. ReBaR's threads do not look at it.
+    void setSuspended(bool suspended) { _suspended = suspended; }
 
     inline constexpr static bool canUseGPU()
     {
@@ -107,6 +157,14 @@ public:
 #endif
     }
 
+    // AlgoGPAP's options from mallob's.
+    static GpapOptions gpapOptions(const Parameters &params)
+    {
+        GpapOptions o;
+        o.work = params.gpapWork();
+        o.probe.seconds = params.gpapProbeSeconds();
+        return o;
+    }
     // Called from MPI (sharing) side: the formula's serialized payload (compressed with -cf).
     // GPAP's engine holds the formula; ReBaR takes it with the shared clauses.
     void insertOriginalClauses(const int *begin, size_t size, bool compressed = false)
@@ -163,7 +221,11 @@ public:
     // Called from MPI (sharing) side; variant for plain list of zero-terminated clauses
     void insertClausesFromSharing(const int *begin, size_t size)
     {
+#ifdef MALLOB_USE_GPAP
+        _round_input.add(std::vector<int>(begin, begin + size));
+#else
         _pre_buffer.insert(begin, begin + size);
+#endif
     }
 
     // Called from MPI (sharing) side
@@ -171,17 +233,31 @@ public:
     {
         int nbExportedClauses, nbExportedLits;
         auto result = _post_buffer.exportBuffer(limit, nbExportedClauses, nbExportedLits);
+        _nb_exported += nbExportedClauses;
+        _post_buffer_exports++;
         LOG(V2_INFO, "[GPU] post-buf yielded %lu clauses from GPU for sharing\n", nbExportedClauses);
         return result;
     }
 
 private:
-    // Our two background workers:
+    // Our two background workers (ReBaR). A GPAP build runs only the first, GPAP's rounds.
     std::future<void> _fut_pre;  // prepares and submits GPU tasks
     std::future<void> _fut_post; // retrieves and processes GPU results
     std::atomic_bool _terminate{false};
+    std::atomic_bool _suspended{false};
+    std::atomic_long _nb_exported{0}; // the GPU's clauses sharing exported (sharing's thread)
+    std::atomic_long _post_buffer_exports{0}; // how many times sharing exported from the post-buffer
+#ifdef MALLOB_USE_GPAP
+    float _created_at = Timer::elapsedSeconds();
+    double _round_seconds = 0, _round_cpu_seconds = 0; // the rounds' wall and CPU time, by the round thread
+    static constexpr float kSummarySeconds = 10;     // between two summary lines
+    GpapPublisher _publisher{size_t(1) << 20}; // GPAP's clauses into the post-buffer, refused ones offered again after an export
+#endif
 
+#ifndef MALLOB_USE_GPAP
+    // ReBaR's input: every shared clause, from which a round takes a page of related ones.
     EnvironmentalClauseStore _pre_buffer;
+#endif
 
     void launchBackgroundThreads()
     {
@@ -190,11 +266,14 @@ private:
 #ifdef MALLOB_USE_GPAP
         if (!_gpap.enabled())
             return;
-#endif
+        _fut_pre = ProcessWideThreadPool::get().addTask([&]()
+                                                        { runGpapRounds(); });
+#else
         _fut_pre = ProcessWideThreadPool::get().addTask([&]()
                                                         { runPrepareGpuCalls(); });
         _fut_post = ProcessWideThreadPool::get().addTask([&]()
                                                          { runProcessGpuResults(); });
+#endif
     }
     void joinBackgroundThreads()
     {
@@ -205,6 +284,72 @@ private:
             _fut_post.get();
     }
 
+#ifdef MALLOB_USE_GPAP
+    // GPAP's rounds, back to back on one thread: each takes what sharing brought since the last one and
+    // runs its GPU work (which blocks for at most its budget), and what it found goes to the post-buffer at
+    // once. With nothing new to take, or while the job is suspended, it looks again 10 ms later. Every 10 s it
+    // logs what the rounds did since its last line, if they did something (gpapSummaryDue).
+    void runGpapRounds()
+    {
+        GpapTotals last = gpapTotals();
+        float checked = last.at;
+        while (!_terminate)
+        {
+            if (_suspended || !prepareGpuCall())
+                usleep(10 * 1000);
+            if (Timer::elapsedSeconds() - checked < kSummarySeconds || !_gpap.stats().built)
+                continue;
+            const GpapTotals now = gpapTotals();
+            checked = now.at;
+            if (!gpapSummaryDue(last, now))
+                continue;
+            logGpapSummary("last", last, now);
+            last = now;
+        }
+    }
+    static double threadCpuSeconds()
+    {
+        timespec ts;
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+        return ts.tv_sec + ts.tv_nsec * 1e-9;
+    }
+    // Whether a summary line is due for the span between two totals: the rounds took or dropped clauses, ran
+    // GPAP, or moved clauses to or through sharing. Not while they wait for clauses, or after GPAP gave up.
+    static bool gpapSummaryDue(const GpapTotals &a, const GpapTotals &b)
+    {
+        return b.input.clausesTaken != a.input.clausesTaken || b.input.clausesDropped != a.input.clausesDropped
+            || b.gpap.work.probe.fixpoints != a.gpap.work.probe.fixpoints || b.gpap.unitsFolded != a.gpap.unitsFolded
+            || b.traffic.launches != a.traffic.launches || b.toSharing != a.toSharing || b.refused != a.refused
+            || b.dropped != a.dropped || b.exported != a.exported;
+    }
+    // What the layer did between two totals: what it took and dropped; the time in GPAP's calls, its rows
+    // and rates (per second of those calls); the fixpoints; the units found and folded; where they went;
+    // MGI's traffic; and the rounds' CPU time (a waiting thread that spins burns a core).
+    static void logGpapSummary(const char *label, const GpapTotals &a, const GpapTotals &b)
+    {
+        const double dt = b.at - a.at;
+        const GpapProbe::Stats &x = a.gpap.work.probe, &y = b.gpap.work.probe;
+        const auto calls = [](const GpapProbe::Stats &s) { return s.fixpointSeconds; };
+        const double gpu = calls(y) - calls(x);
+        const double probes = y.fixpointProbes - x.fixpointProbes;
+        const double impl = y.implications - x.implications;
+        LOG(V2_INFO, "[GPAP] %s %.1f s: took %lld shared clauses (%lld literals) in %lld rounds, dropped %lld at the input; "
+                     "GPU calls %.2f s (%.0f%%) on %d rows, %.2fM probes/s, %.1fM implications/s; %lld fixpoints, %lld cut "
+                     "short; found %lld units, folded %lld shared units; %ld to sharing (%ld refusals, %ld dropped), %ld "
+                     "exported by sharing; MGI %.1f MB up, %.1f MB down, %lld launches; the rounds took %.2f s, %.2f s of "
+                     "it CPU\n",
+            label, dt, (long long) (b.input.clausesTaken - a.input.clausesTaken),
+            (long long) (b.input.litsTaken - a.input.litsTaken), (long long) (b.gpap.rounds - a.gpap.rounds),
+            (long long) (b.input.clausesDropped - a.input.clausesDropped), gpu, dt > 0 ? 100 * gpu / dt : 0.0, b.rows,
+            gpu > 0 ? probes / gpu / 1e6 : 0.0, gpu > 0 ? impl / gpu / 1e6 : 0.0,
+            (long long) (y.fixpoints - x.fixpoints), (long long) (y.fixpointCuts - x.fixpointCuts),
+            (long long) (y.units - x.units), (long long) (b.gpap.unitsFolded - a.gpap.unitsFolded),
+            b.toSharing - a.toSharing, b.refused - a.refused, b.dropped - a.dropped, b.exported - a.exported,
+            (b.traffic.bytesUp - a.traffic.bytesUp) / 1e6, (b.traffic.bytesDown - a.traffic.bytesDown) / 1e6,
+            (long long) (b.traffic.launches - a.traffic.launches), b.roundSeconds - a.roundSeconds,
+            b.roundCpuSeconds - a.roundCpuSeconds);
+    }
+#else
     void runPrepareGpuCalls()
     {
         while (!_terminate)
@@ -215,22 +360,41 @@ private:
             pause();
         }
     }
+#endif
     // A second between rounds, cut short once the interface stops.
     void pause()
     {
         for (int i = 0; i < 100 && !_terminate; i++)
             usleep(10 * 1000);
     }
-    // One round: a page of cohesive clauses from the pre-buffer to the GPU.
-    void prepareGpuCall()
+    // One round. GPAP: the clauses since the last round to the GPU, and what it found to the post-buffer;
+    // false if no clause came.
+    // ReBaR: a page of cohesive clauses from the pre-buffer to the GPU.
+    bool prepareGpuCall()
     {
-        const auto &clauses = _pre_buffer.getSelection(_pageSize);
 #ifdef MALLOB_USE_GPAP
+        const float t0 = Timer::elapsedSeconds();
+        const double c0 = threadCpuSeconds();
+        const std::vector<int> clauses = _round_input.take();
         _gpap.pushClausesToGpu(mgi::span<const int>(clauses));
+        publish(_gpap.pullResolveFromGPU());
+        _round_seconds += Timer::elapsedSeconds() - t0;
+        _round_cpu_seconds += threadCpuSeconds() - c0;
+        return !clauses.empty();
 #else
+        const auto &clauses = _pre_buffer.getSelection(_pageSize);
         _rebar.pushClausesToGpu(mgi::span<const int>(clauses));
+        return true;
 #endif
     }
+#ifdef MALLOB_USE_GPAP
+    // Hands GPAP's clauses to the post-buffer, after any it refused before (GpapPublisher).
+    void publish(std::vector<int> &&found)
+    {
+        _publisher.publish(std::move(found), _post_buffer_exports.load(), [this](int *lits, int len)
+                           { return _post_buffer.addClause({lits, len, len}); });
+    }
+#else
     void runProcessGpuResults()
     {
         while (!_terminate)
@@ -252,6 +416,7 @@ private:
             pause();
         }
     }
+#endif
 
     inline mgi::Memory getFromCacheOr();
 

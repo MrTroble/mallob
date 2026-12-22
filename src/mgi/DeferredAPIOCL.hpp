@@ -192,6 +192,27 @@ namespace mgi
                 alignmentsPerDevice.push_back(subBufferAlignment(device));
         }
 
+        // The largest buffer every device of the context can hold (CL_DEVICE_MAX_MEM_ALLOC_SIZE), so that a
+        // caller can stay under it: with MALLOB_ASSERT, a failed allocation aborts. 0 if a device cannot tell.
+        size_t maxAllocationSize() const
+        {
+            size_t least = 0;
+            for (const auto &device : init.devicesUsed)
+            {
+                cl_ulong bytes = 0;
+                if (clGetDeviceInfo(device(), CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(bytes), &bytes, nullptr) != CL_SUCCESS || bytes == 0)
+                    return 0;
+                least = least == 0 ? (size_t)bytes : std::min(least, (size_t)bytes);
+            }
+            return least;
+        }
+
+        // Whether this runs on NVIDIA's OpenCL, whose wait for a task spins, taking a CPU core.
+        bool onNvidia() const
+        {
+            return init.platform.getInfo<CL_PLATFORM_NAME>().find("NVIDIA") != std::string::npos;
+        }
+
         Kernel loadKernel(const std::string &file, const KernelCache &cache = {})
         {
             // TODO Caching
