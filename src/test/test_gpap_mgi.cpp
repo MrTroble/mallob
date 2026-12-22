@@ -1775,6 +1775,7 @@ static void testGpapKeepsNoFormulaCopy(mgi::DeferredAPI &api) {
 static void testInterfaceInUseOnlyWithGpap(mgi::DeferredAPI &api) {
     GpuClauseInterface off(api, gpapParams(false), false), on(api, gpapParams(true), false);
     CHECK(!off.inUse() && on.inUse());
+    CHECK(!Parameters().gpap());   // off unless asked for
     LOG(V2_INFO, "testInterfaceInUseOnlyWithGpap: ok\n");
 }
 
