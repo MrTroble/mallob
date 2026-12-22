@@ -171,11 +171,13 @@ void MgiGpu::waitWithoutSpinning(mgi::Task task) {
 #ifdef MGI_API_OCL_HOST
     if (pollWaits_) {
         const cl_event event = (cl_event)task.internal;
-        cl_command_queue queue = nullptr;   // MGI never flushes it, and a launch that is only polled may stay in it
-        if (clGetEventInfo(event, CL_EVENT_COMMAND_QUEUE, sizeof(queue), &queue, nullptr) == CL_SUCCESS && queue)
-            clFlush(queue);
+        // MGI never flushes its queue, and a launch that is only polled may stay in it for good. So without a
+        // flush, no polling: MGI's own wait below flushes.
+        cl_command_queue queue = nullptr;
+        const bool flushed = clGetEventInfo(event, CL_EVENT_COMMAND_QUEUE, sizeof(queue), &queue, nullptr) ==
+                                 CL_SUCCESS && queue && clFlush(queue) == CL_SUCCESS;
         cl_int status = CL_QUEUED;   // then submitted, running, complete (0), or an error (negative)
-        while (clGetEventInfo(event, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(status), &status, nullptr) ==
+        while (flushed && clGetEventInfo(event, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(status), &status, nullptr) ==
                    CL_SUCCESS && status > CL_COMPLETE)
             std::this_thread::sleep_for(std::chrono::microseconds(kPollMicros));
     }
